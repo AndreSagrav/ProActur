@@ -766,6 +766,18 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
     const timer = setTimeout(() => controller.abort(), timeoutMs);
 
     const modelToUse = specificModel || config.GROQ_CHAT_MODEL || 'openai/gpt-oss-120b';
+    const isReasoningModel = /gpt-oss|deepseek-r1|qwq/i.test(modelToUse);
+    const reqBody = {
+      model: modelToUse,
+      messages: [
+        { role: 'system', content: 'Eres un copiloto ejecutivo en tiempo real de clase mundial. Responde estrictamente con JSON valido sin markdown.' },
+        { role: 'user', content: prompt }
+      ],
+      temperature: 0.1
+    };
+    if (!isReasoningModel) {
+      reqBody.response_format = { type: 'json_object' };
+    }
 
     try {
       const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
@@ -774,15 +786,7 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
           'Content-Type': 'application/json',
           'Authorization': `Bearer ${key}`
         },
-        body: JSON.stringify({
-          model: modelToUse,
-          messages: [
-            { role: 'system', content: 'Eres un copiloto ejecutivo en tiempo real de clase mundial. Responde estrictamente con JSON valido sin markdown.' },
-            { role: 'user', content: prompt }
-          ],
-          temperature: 0.1,
-          response_format: { type: 'json_object' }
-        }),
+        body: JSON.stringify(reqBody),
         signal: controller.signal
       });
 
@@ -1231,21 +1235,25 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
       const timer = setTimeout(() => controller.abort(), 20000);
 
       try {
+        const isReasoningModel = /gpt-oss|deepseek-r1|qwq/i.test(modelName);
+        const bodyObj = {
+          model: modelName,
+          messages: [
+            { role: 'system', content: 'Eres un asistente ejecutivo que responde estrictamente en JSON.' },
+            { role: 'user', content: prompt }
+          ],
+          temperature: 0.2
+        };
+        if (!isReasoningModel) {
+          bodyObj.response_format = { type: 'json_object' };
+        }
         const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             'Authorization': `Bearer ${key}`
           },
-          body: JSON.stringify({
-            model: modelName,
-            messages: [
-              { role: 'system', content: 'Eres un asistente ejecutivo que responde estrictamente en JSON.' },
-              { role: 'user', content: prompt }
-            ],
-            temperature: 0.2,
-            response_format: { type: 'json_object' }
-          }),
+          body: JSON.stringify(bodyObj),
           signal: controller.signal
         });
 

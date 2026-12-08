@@ -915,22 +915,26 @@ class ModelRegistryService {
       let rawText = '';
 
       if (entry.provider === 'groq') {
+        const isReasoningModel = /gpt-oss|deepseek-r1|qwq/i.test(entry.model);
+        const groqBody = {
+          model: entry.model,
+          messages: [
+            { role: 'system', content: 'Responde estrictamente con JSON válido sin markdown.' },
+            { role: 'user', content: CANARY_TEST_PROMPT }
+          ],
+          temperature: 0.0,
+          max_tokens: 1200
+        };
+        if (!isReasoningModel) {
+          groqBody.response_format = { type: 'json_object' };
+        }
         const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             'Authorization': `Bearer ${config.GROQ_API_KEY}`
           },
-          body: JSON.stringify({
-            model: entry.model,
-            messages: [
-              { role: 'system', content: 'Responde estrictamente con JSON válido sin markdown.' },
-              { role: 'user', content: CANARY_TEST_PROMPT }
-            ],
-            temperature: 0.0,
-            max_tokens: 350,
-            response_format: { type: 'json_object' }
-          }),
+          body: JSON.stringify(groqBody),
           signal: controller.signal
         });
         clearTimeout(timer);
@@ -980,7 +984,7 @@ class ModelRegistryService {
               { role: 'user', content: CANARY_TEST_PROMPT }
             ],
             temperature: 0.0,
-            max_tokens: 350
+            max_tokens: 1200
           }),
           signal: controller.signal
         });
@@ -1005,7 +1009,7 @@ class ModelRegistryService {
               { role: 'user', content: CANARY_TEST_PROMPT }
             ],
             temperature: 0.0,
-            max_tokens: 350
+            max_tokens: 1200
           }),
           signal: controller.signal
         });
