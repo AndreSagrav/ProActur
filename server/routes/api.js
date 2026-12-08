@@ -6,6 +6,7 @@ const crypto = require('crypto');
 const config = require('../config');
 
 const aiService = require('../services/aiService');
+const modelRegistryService = require('../services/modelRegistryService');
 const notionService = require('../services/notionService');
 const storageService = require('../services/storageService');
 const { checkSupabaseStatus, keepAliveSupabase, getSupabaseClient } = require('../services/supabaseClient');
@@ -44,6 +45,7 @@ router.get('/keep-alive', async (req, res) => {
   try {
     const result = await keepAliveSupabase();
     let mailSync = null;
+    let modelSync = null;
     if (req.query.sync === '1' || req.headers['x-vercel-cron']) {
       try {
         await bankMailService.syncFromCloud();
@@ -55,13 +57,29 @@ router.get('/keep-alive', async (req, res) => {
         mailSync = { success: false, error: e.message };
       }
     }
+    if (req.query.syncModels === '1' || req.headers['x-vercel-cron']) {
+      try {
+        const snap = await modelRegistryService.getRegistrySnapshot();
+        if (req.query.syncModels === '1' || snap.needsDailySync) {
+          modelSync = await modelRegistryService.syncAndEvaluateRegistry({
+            maxEvalModels: 8,
+            timeBudgetMs: 22000
+          });
+        } else {
+          modelSync = { skipped: true, lastSyncedAt: snap.lastSyncedAt };
+        }
+      } catch (e) {
+        modelSync = { success: false, error: e.message };
+      }
+    }
     const statusCode = result.success || !result.configured ? 200 : 500;
     res.status(statusCode).json({
       status: result.success ? 'ok' : 'warning',
       timestamp: new Date().toISOString(),
       service: 'ProActur Supabase Keep-Alive',
       ...result,
-      mailSync
+      mailSync,
+      modelSync
     });
   } catch (err) {
     res.status(500).json({
@@ -101,16 +119,80 @@ async function handleCronMailSync(req, res) {
 router.get('/cron/mail-sync', handleCronMailSync);
 router.post('/cron/mail-sync', handleCronMailSync);
 
+// Cron diario / manual de auto-descubrimiento y Canary Eval de modelos gratuitos
+async function handleCronModelsSync(req, res) {
+  try {
+    const configuredSecret = (config.CRON_SECRET || '').trim();
+    if (configuredSecret) {
+      const authHeader = req.headers.authorization || '';
+      const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      const provided = bearer || String(req.query.secret || '').trim();
+      const hashA = crypto.createHash('sha256').update(provided).digest();
+      const hashB = crypto.createHash('sha256').update(configuredSecret).digest();
+      if (!provided || !crypto.timingSafeEqual(hashA, hashB)) {
+        return res.status(401).json({ success: false, error: 'CRON_SECRET inválido' });
+      }
+    }
+    const result = await modelRegistryService.syncAndEvaluateRegistry({
+      maxEvalModels: Number(req.query.maxEval) || 10,
+      timeBudgetMs: 32000
+    });
+    return res.json({ timestamp: new Date().toISOString(), ...result });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+}
+
+router.get('/cron/models-sync', handleCronModelsSync);
+router.post('/cron/models-sync', handleCronModelsSync);
+
+// Inspección y sincronización autenticada del Registro Dinámico de Modelos
+router.get('/models/registry', async (req, res) => {
+  try {
+    const snapshot = await modelRegistryService.getRegistrySnapshot();
+    res.json(snapshot);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.post('/models/sync-registry', async (req, res) => {
+  try {
+    const maxEvalModels = Number(req.body?.maxEvalModels) || 10;
+    const result = await modelRegistryService.syncAndEvaluateRegistry({
+      maxEvalModels,
+      timeBudgetMs: 32000
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 router.get('/health', async (req, res) => {
   try {
     const supabaseStatus = await checkSupabaseStatus();
     const providers = (typeof aiService.getAvailableProviders === "function") ? aiService.getAvailableProviders() : ["gemini"];
+    let registrySummary = null;
+    try {
+      const snap = await modelRegistryService.getRegistrySnapshot();
+      registrySummary = {
+        storageMode: snap.storageMode,
+        activeCount: snap.activeCount,
+        cooldownCount: snap.cooldownCount,
+        disabledCount: snap.disabledCount,
+        lastSyncedAt: snap.lastSyncedAt,
+        topLive: snap.rankings.live_fast.slice(0, 2).map(m => `${m.provider}:${m.model}`),
+        topDeep: snap.rankings.deep_analysis.slice(0, 2).map(m => `${m.provider}:${m.model}`)
+      };
+    } catch (_) {}
 
     res.json({
       status: 'ok',
       hasGeminiKey: Boolean(process.env.GEMINI_API_KEY),
       activeAiModel: aiService.geminiModel,
       aiProviders: providers,
+      modelRegistry: registrySummary,
       supabase: supabaseStatus,
       hasNotionKey: Boolean(process.env.NOTION_API_KEY),
       hasNotionDb: Boolean(process.env.NOTION_DATABASE_ID)
@@ -427,23 +509,72 @@ router.post('/meetings/live-finalize', async (req, res) => {
       }
     }
 
+    // DOBLE PASADA FINAL AUDITADA: síntesis profunda sobre la transcripción completa + auditor crítico multi-proveedor
+    let finalSummary = meetingData.summary || 'Resumen de reunion analizada en vivo por ProActur AI';
+    let finalTopics = meetingData.keyTopics || [];
+    let finalDecisions = meetingData.keyDecisions || [];
+    let finalActions = meetingData.actionItems || [];
+    let finalAdvice = meetingData.proactiveAdvice || [];
+    let qualityAudit = null;
+
+    if (finalTranscript.trim().length >= 120 || (meetingData.userNotes || '').trim().length >= 50) {
+      try {
+        const refined = await aiService.auditAndRefineMeeting({
+          draft: {
+            title: finalTitle,
+            summary: finalSummary,
+            keyTopics: finalTopics,
+            keyDecisions: finalDecisions,
+            actionItems: finalActions,
+            proactiveAdvice: finalAdvice
+          },
+          transcript: finalTranscript,
+          userNotes: meetingData.userNotes || '',
+          meetingTitle: finalTitle,
+          timeBudgetMs: 26000
+        });
+
+        if (refined) {
+          if (refined.summary && refined.summary.trim().length > 20) finalSummary = refined.summary.trim();
+          if (Array.isArray(refined.keyTopics) && refined.keyTopics.length > 0) finalTopics = refined.keyTopics;
+          if (Array.isArray(refined.keyDecisions) && refined.keyDecisions.length > 0) finalDecisions = refined.keyDecisions;
+          if (Array.isArray(refined.actionItems) && refined.actionItems.length > 0) finalActions = refined.actionItems;
+          if (Array.isArray(refined.proactiveAdvice) && refined.proactiveAdvice.length > 0) finalAdvice = refined.proactiveAdvice;
+          if (refined.title && !aiService.isGenericTitle(refined.title) && (!meetingData.title || aiService.isGenericTitle(meetingData.title))) {
+            finalTitle = refined.title.trim();
+          }
+          qualityAudit = refined.qualityAudit || null;
+        }
+      } catch (auditErr) {
+        console.warn('[Live Finalize Audit Warn]:', auditErr.message);
+      }
+    }
+
+    const finalTags = ['finalizada'];
+    if (qualityAudit?.audited) {
+      finalTags.push('auditada-ia');
+    }
+
     const saved = await storageService.saveMeeting({
       ...(meetingData.id ? { id: meetingData.id } : {}),
       title: finalTitle,
-      summary: meetingData.summary || 'Resumen de reunion analizada en vivo por ProActur AI',
-      keyTopics: meetingData.keyTopics || [],
-      keyDecisions: meetingData.keyDecisions || [],
-      actionItems: meetingData.actionItems || [],
-      proactiveAdvice: meetingData.proactiveAdvice || [],
+      summary: finalSummary,
+      keyTopics: finalTopics,
+      keyDecisions: finalDecisions,
+      actionItems: finalActions,
+      proactiveAdvice: finalAdvice,
       transcript: finalTranscript,
-      tags: ['finalizada'],
+      tags: finalTags,
       source: 'live-meeting',
       createdAt: meetingData.createdAt || new Date().toISOString()
     });
 
     await syncMeetingTasks(saved);
 
-    res.json(saved);
+    res.json({
+      ...saved,
+      ...(qualityAudit ? { qualityAudit } : {})
+    });
   } catch (err) {
     console.error('[Live Meeting Finalize] Error:', err);
     res.status(500).json({ error: err.message });

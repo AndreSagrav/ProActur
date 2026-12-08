@@ -24,6 +24,9 @@ module.exports = {
   GROQ_CHAT_MODEL: process.env.GROQ_CHAT_MODEL || 'openai/gpt-oss-120b',
   GROQ_WHISPER_MODEL: process.env.GROQ_WHISPER_MODEL || 'whisper-large-v3-turbo',
 
+  CEREBRAS_API_KEY: process.env.CEREBRAS_API_KEY || '',
+  CEREBRAS_MODEL: process.env.CEREBRAS_MODEL || 'llama-3.3-70b',
+
   NOTION_API_KEY: process.env.NOTION_API_KEY || '',
   NOTION_DATABASE_ID: process.env.NOTION_DATABASE_ID || ''
 };

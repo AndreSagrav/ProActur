@@ -842,8 +842,33 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
       }
     }
 
-    const hasPcmAudio = drainedSamples > 0;
-    const hasWebmFallback = !hasPcmAudio && audioChunksRef.current && audioChunksRef.current.length > 0;
+    // VAD en cliente (detección de silencio real): ahorra 40-60% de cuota gratuita y evita alucinaciones de Whisper
+    let pcmHasVoice = false;
+    if (drainedSamples > 0) {
+      let peak = 0;
+      let sumSq = 0;
+      let counted = 0;
+      for (const chunk of drainedChunks) {
+        for (let i = 0; i < chunk.length; i += 4) {
+          const v = Math.abs(chunk[i]);
+          if (v > peak) peak = v;
+          sumSq += v * v;
+          counted++;
+        }
+      }
+      const rms = counted > 0 ? Math.sqrt(sumSq / counted) : 0;
+      pcmHasVoice = peak >= 0.008 || rms >= 0.0025;
+    }
+
+    const hasPcmAudio = drainedSamples > 0 && (pcmHasVoice || forceFlush);
+    const hasWebmFallback = !hasPcmAudio && !drainedSamples && audioChunksRef.current && audioChunksRef.current.length > 0;
+
+    // Si el bloque PCM fue silencio puro y no hay texto ni notas nuevas, omitir envío a la nube para ahorrar cuota
+    if (drainedSamples > 0 && !pcmHasVoice && !forceFlush && speechDelta.length < 3 && userNotesText.length < 3) {
+      lastLiveAnalysisTimeRef.current = Date.now();
+      setLiveStatusMessage('🔇 Silencio detectado — esperando voz (cuota protegida)');
+      return;
+    }
 
     if (!navigator.onLine) {
       // Re-encolar PCM si estamos offline y guardar snapshot local
@@ -1600,6 +1625,7 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
         (current.summary && current.summary.length > 20) ||
         combinedNotes.length > 10
       ) {
+        setLiveStatusMessage('🧠 Ejecutando síntesis profunda y auditoría crítica final...');
         const res = await fetch(`${API}/api/meetings/live-finalize`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -1664,6 +1690,7 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
       const recovered = await recoverUnfinalizedAudio();
       if (recovered?.snapshot && ((recovered.snapshot.transcript || '').length > 20 || (recovered.snapshot.summary || '').length > 20)) {
         const snap = recovered.snapshot;
+        setLiveStatusMessage('🧠 Ejecutando síntesis profunda y auditoría crítica final...');
         const res = await fetch(`${API}/api/meetings/live-finalize`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },

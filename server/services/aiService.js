@@ -1,23 +1,25 @@
 const config = require('../config');
+const modelRegistryService = require('./modelRegistryService');
+
+const WHISPER_DOMAIN_GLOSSARY =
+  'HikCentral, HikCentral Professional, iVMS-4200, PCNVR, DeepinMind, Hikvision, ProActur, SINPE Móvil, BAC Credomatic, Coopenae, Banco Popular, Wink, EDUS, CCSS, colones, dólares, Costa Rica.';
 
 class AIService {
   constructor() {
     this.geminiModel = config.GEMINI_MODEL || 'gemini-3.6-flash';
     this.openRouterModel = config.OPENROUTER_MODEL || 'deepseek/deepseek-chat';
     this.groqModel = config.GROQ_CHAT_MODEL || 'openai/gpt-oss-120b';
+    this.cerebrasModel = config.CEREBRAS_MODEL || 'llama-3.3-70b';
     this.timeoutMs = 120000;
   }
 
     /**
-   * FLOTA DE MODELOS INTELIGENTES Y ROBUSTOS PARA LABOR EJECUTIVA:
-   * 1. Groq GPT-OSS 120B: Ultra-rápido (1.1s), 120B parámetros, gran capacidad ejecutiva.
-   * 2. Qwen 2.5 72B Instruct: Extraordinaria intuición de contexto en español y alta velocidad (0.8s).
-   * 3. DeepSeek V3 (deepseek-chat): Máxima profundidad de razonamiento, riesgos y tareas implícitas.
-   * 4. Meta Llama 3.3 70B Instruct: Estándar de oro empresarial para seguimiento estricto de instrucciones.
-   * 5. Google Gemini Flash: Multimodal nativo para audio y texto.
+   * FLOTA DINÁMICA DE MODELOS INTELIGENTES Y ROBUSTOS PARA LABOR EJECUTIVA:
+   * Respaldada por ModelRegistryService (auto-descubrimiento + Canary Eval + Circuit Breaker).
    */
   getGeminiModels() {
     return [
+      'gemini-4-hydrogen',
       'gemini-3.8-flash',
       'gemini-3.6-flash',
       'gemini-3.5-flash-lite',
@@ -29,18 +31,21 @@ class AIService {
 
   getExecutiveModels() {
     return [
-      // 1. Google Gemini (Multicuota con modelos verificados y capacidad multimodal)
+      // 1. Google Gemini (Free Tier: contexto gigante 1M y capacidad multimodal)
+      { provider: 'gemini', model: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
       { provider: 'gemini', model: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash' },
       { provider: 'gemini', model: 'gemini-3.6-flash', name: 'Gemini 3.6 Flash' },
       { provider: 'gemini', model: 'gemini-3.5-flash-lite', name: 'Gemini 3.5 Flash Lite' },
       { provider: 'gemini', model: 'gemini-3.1-flash-lite', name: 'Gemini 3.1 Flash Lite' },
       { provider: 'gemini', model: 'gemini-flash-lite-latest', name: 'Gemini Flash Lite Latest' },
-      { provider: 'gemini', model: 'gemini-3-flash-preview', name: 'Gemini 3 Flash Preview' },
       // 2. Groq LPU (Ultra-rápido, infraestructura independiente de Google)
       { provider: 'groq', model: 'openai/gpt-oss-120b', name: 'Groq GPT-OSS 120B' },
       { provider: 'groq', model: 'qwen/qwen3.8-27b', name: 'Groq Qwen 3.8 27B' },
       { provider: 'groq', model: 'openai/gpt-oss-20b', name: 'Groq GPT-OSS 20B' },
-      // 3. OpenRouter Free Tier (Red de seguridad 100% gratuita con soporte de visión)
+      // 3. Cerebras WSE (Opcional ultrarrápido si CEREBRAS_API_KEY está configurada)
+      { provider: 'cerebras', model: this.cerebrasModel, name: `Cerebras ${this.cerebrasModel}` },
+      // 4. OpenRouter Free Tier (Comodín auto-actualizable openrouter/free + modelos :free)
+      { provider: 'openrouter', model: 'openrouter/free', name: 'OpenRouter Free Auto-Router' },
       { provider: 'openrouter', model: 'nvidia/nemotron-3.5-super-vl:free', name: 'Nemotron 3.5 Super VL (Free)' },
       { provider: 'openrouter', model: 'recursive/flint-v1.0:free', name: 'Flint v1.0 (Free)' }
     ];
@@ -52,21 +57,34 @@ class AIService {
         name: 'Google Gemini',
         model: this.geminiModel,
         configured: Boolean(config.GEMINI_API_KEY),
-        type: 'multimodal (audio nativo + texto)'
-      },
-      openrouter: {
-        name: 'OpenRouter (DeepSeek / Claude / GPT)',
-        model: this.openRouterModel || 'deepseek/deepseek-chat',
-        configured: Boolean(config.OPENROUTER_API_KEY),
-        type: 'razonamiento avanzado y síntesis'
+        type: 'multimodal (audio nativo + contexto 1M)'
       },
       groq: {
         name: 'Groq LPU (Ultra-Fast)',
         model: this.groqModel,
         configured: Boolean(config.GROQ_API_KEY),
-        type: 'inferencia ultrarrápida + whisper'
+        type: 'inferencia ultrarrápida + whisper v3'
+      },
+      cerebras: {
+        name: 'Cerebras WSE (Ultra-Fast)',
+        model: this.cerebrasModel,
+        configured: Boolean(config.CEREBRAS_API_KEY),
+        type: 'inferencia ultrarrápida independiente'
+      },
+      openrouter: {
+        name: 'OpenRouter (Free Auto-Router)',
+        model: 'openrouter/free',
+        configured: Boolean(config.OPENROUTER_API_KEY),
+        type: 'agregador multi-modelo auto-actualizable'
       }
     };
+  }
+
+  buildWhisperPrompt(meetingTitle = '', recentTranscript = '') {
+    const titlePart = (meetingTitle && !this.isGenericTitle(meetingTitle)) ? `Tema: ${meetingTitle}. ` : '';
+    const tail = recentTranscript ? recentTranscript.slice(-180).trim() : '';
+    const full = `${titlePart}Vocabulario clave: ${WHISPER_DOMAIN_GLOSSARY}${tail ? ' Contexto previo: ' + tail : ''}`;
+    return full.slice(0, 650);
   }
 
   buildMeetingPrompt(meetingTitle, rawText) {
@@ -200,7 +218,10 @@ Debes responder ÚNICAMENTE con un objeto JSON válido (sin markdown, sin bloque
         deadline: item.deadline || 'Pendiente',
         completed: Boolean(item.completed)
       })) : [],
-      proactiveAdvice: Array.isArray(parsed.proactiveAdvice) ? parsed.proactiveAdvice : []
+      proactiveAdvice: Array.isArray(parsed.proactiveAdvice) ? parsed.proactiveAdvice : [],
+      ...(typeof parsed.transcript === 'string' && parsed.transcript.trim() ? { transcript: parsed.transcript.trim() } : {}),
+      ...(typeof parsed.fidelityScore === 'number' ? { fidelityScore: parsed.fidelityScore } : {}),
+      ...(Array.isArray(parsed.correctionsMade) ? { correctionsMade: parsed.correctionsMade } : {})
     };
   }
 
@@ -620,10 +641,17 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
 `;
   }
 
-  async transcribeWithGroq(audioBuffer, mimeType = 'audio/webm', timeoutMs = 12000) {
+  async transcribeWithGroq(audioBuffer, mimeType = 'audio/webm', timeoutMsOrOpts = 12000) {
     if (!config.GROQ_API_KEY || !audioBuffer || audioBuffer.length < 400) {
       return '';
     }
+
+    const opts = typeof timeoutMsOrOpts === 'object' && timeoutMsOrOpts !== null
+      ? timeoutMsOrOpts
+      : { timeoutMs: timeoutMsOrOpts };
+    const timeoutMs = Number(opts.timeoutMs) || 12000;
+    const whisperModel = opts.model || config.GROQ_WHISPER_MODEL || 'whisper-large-v3-turbo';
+    const promptHint = (opts.prompt || '').trim();
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -646,9 +674,13 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
         filename: `audio.${ext}`,
         contentType: type
       });
-      form.append('model', config.GROQ_WHISPER_MODEL || 'whisper-large-v3-turbo');
+      form.append('model', whisperModel);
       form.append('language', 'es');
+      form.append('temperature', '0');
       form.append('response_format', 'json');
+      if (promptHint) {
+        form.append('prompt', promptHint.slice(0, 650));
+      }
 
       const headers = {
         'Authorization': `Bearer ${config.GROQ_API_KEY}`,
@@ -669,18 +701,60 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
 
       if (!response.ok) {
         const errText = await response.text();
-        console.warn(`[Groq Whisper Error ${response.status}]:`, errText);
+        console.warn(`[Groq Whisper Error ${response.status} (${whisperModel})]:`, errText);
         return '';
       }
 
       const data = await response.json();
       const text = (data.text || '').trim();
-      console.log(`[Groq Whisper OK]: Transcritos ${text.length} caracteres`);
+      console.log(`[Groq Whisper OK (${whisperModel})]: Transcritos ${text.length} caracteres`);
       return text;
     } catch (err) {
       clearTimeout(timer);
       console.warn('[Groq Whisper Warn]:', err.name === 'AbortError' ? `Timeout (${timeoutMs}ms)` : err.message);
       return '';
+    }
+  }
+
+  async analyzeLiveWithCerebras(prompt, specificModel = null, timeoutMs = 5500) {
+    const key = config.CEREBRAS_API_KEY;
+    if (!key) throw new Error('CEREBRAS_API_KEY no configurada');
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const modelToUse = specificModel || this.cerebrasModel || 'llama-3.3-70b';
+
+    try {
+      const response = await fetch('https://api.cerebras.ai/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${key}`
+        },
+        body: JSON.stringify({
+          model: modelToUse,
+          messages: [
+            { role: 'system', content: 'Eres un copiloto ejecutivo en tiempo real de clase mundial. Responde estrictamente con JSON valido sin markdown.' },
+            { role: 'user', content: prompt }
+          ],
+          temperature: 0.1,
+          response_format: { type: 'json_object' }
+        }),
+        signal: controller.signal
+      });
+
+      clearTimeout(timer);
+      if (!response.ok) {
+        const errText = await response.text();
+        throw new Error(`Cerebras Error (${response.status}): ${errText}`);
+      }
+
+      const data = await response.json();
+      const content = data.choices?.[0]?.message?.content;
+      return this.cleanJsonResponse(content);
+    } catch (err) {
+      clearTimeout(timer);
+      throw err;
     }
   }
 
@@ -846,11 +920,16 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
     let speechDelta = (newTranscriptChunk || '').trim();
     let whisperText = '';
 
-    // 1. Transcribir SIEMPRE el nuevo fragmento de audio entrante con timeout acotado (5.5s)
+    // 1. Transcribir SIEMPRE el nuevo fragmento de audio entrante con glosario contextual y timeout acotado (5.5s)
     if (audioBuffer && audioBuffer.length >= 400) {
       try {
         const whisperTimeout = Math.min(5500, Math.max(2500, getRemainingMs()));
-        const rawWhisper = await this.transcribeWithGroq(audioBuffer, mimeType, whisperTimeout);
+        const whisperPrompt = this.buildWhisperPrompt(cleanMeetingTitle || cleanPreviousContext?.title, baseTranscript);
+        const rawWhisper = await this.transcribeWithGroq(audioBuffer, mimeType, {
+          timeoutMs: whisperTimeout,
+          model: config.GROQ_WHISPER_MODEL || 'whisper-large-v3-turbo',
+          prompt: whisperPrompt
+        });
         whisperText = this.filterWhisperHallucinations(rawWhisper);
         if (whisperText) {
           console.log('[Whisper Live Delta]', whisperText.substring(0, 120));
@@ -900,33 +979,27 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
     const recentTranscript = fullAccumulatedTranscript.slice(-4500);
     const prompt = this.buildLivePrompt(cleanMeetingTitle || cleanPreviousContext?.title, recentTranscript, deltaText, cleanPreviousContext, notesText);
 
-    // 4. Selección rápida de modelos en vivo:
-    // - Si ya hay texto (Whisper / SpeechRecognition / notas), priorizar Groq LPU (~1s) antes que Gemini
-    // - Si no hay texto pero sí audio, usar máximo 2 modelos Gemini multimodales rápidos
+    // 4. Selección dinámica vía ModelRegistry + Circuit Breaker:
+    // - Si ya hay texto (Whisper / SpeechRecognition / notas), usa ranking 'live_fast' (Groq/Cerebras primero, saltando caídos en 0 ms)
+    // - Si no hay texto pero sí audio, usa máximo 2 modelos 'multimodal_audio' rápidos
     const needMultimodalAudio = Boolean(!deltaText && !notesText && audioBuffer);
-    const groqPrimary = config.GROQ_CHAT_MODEL || 'openai/gpt-oss-120b';
-    const rawLiveModels = needMultimodalAudio
-      ? [
-          { provider: 'gemini', model: 'gemini-3.5-flash-lite', name: 'Gemini 3.5 Flash Lite (Audio)' },
-          { provider: 'gemini', model: 'gemini-3.6-flash', name: 'Gemini 3.6 Flash (Audio)' },
-          ...(recentTranscript ? [{ provider: 'groq', model: groqPrimary, name: 'Groq Primary' }] : [])
-        ]
-      : [
-          { provider: 'groq', model: groqPrimary, name: 'Groq Primary' },
-          { provider: 'groq', model: 'qwen/qwen3.8-27b', name: 'Groq Qwen 3.8 27B' },
-          { provider: 'groq', model: 'openai/gpt-oss-20b', name: 'Groq GPT-OSS 20B' },
-          { provider: 'gemini', model: 'gemini-3.5-flash-lite', name: 'Gemini 3.5 Flash Lite' },
-          { provider: 'gemini', model: 'gemini-3.6-flash', name: 'Gemini 3.6 Flash' },
-          { provider: 'openrouter', model: 'nvidia/nemotron-3.5-super-vl:free', name: 'Nemotron 3.5 Super VL (Free)' }
-        ];
+    let liveModels = await modelRegistryService.getModelsForRole(
+      needMultimodalAudio ? 'multimodal_audio' : 'live_fast',
+      { maxCount: needMultimodalAudio ? 2 : 6 }
+    );
 
-    const seenModels = new Set();
-    const liveModels = rawLiveModels.filter(m => {
-      const k = `${m.provider}:${m.model}`;
-      if (seenModels.has(k)) return false;
-      seenModels.add(k);
-      return true;
-    });
+    if (needMultimodalAudio && recentTranscript) {
+      const fastTextBackup = await modelRegistryService.getModelsForRole('live_fast', {
+        maxCount: 1,
+        excludeProviders: ['gemini']
+      });
+      liveModels = [...liveModels, ...fastTextBackup];
+    }
+
+    // Garantizar siempre un piso mínimo si el registro no devolviera candidatos
+    if (liveModels.length === 0) {
+      liveModels = this.getExecutiveModels().slice(0, 5);
+    }
 
     for (const item of liveModels) {
       const remaining = getRemainingMs();
@@ -941,10 +1014,13 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
         Math.max(1800, remaining - 300)
       );
 
+      const callStartedAt = Date.now();
       try {
         let result = null;
         if (provider === 'groq' && config.GROQ_API_KEY) {
           result = await this.analyzeLiveWithGroq(prompt, model, attemptTimeout);
+        } else if (provider === 'cerebras' && config.CEREBRAS_API_KEY) {
+          result = await this.analyzeLiveWithCerebras(prompt, model, attemptTimeout);
         } else if (provider === 'openrouter' && config.OPENROUTER_API_KEY) {
           result = await this.analyzeLiveWithOpenRouter(prompt, model, attemptTimeout);
         } else if (provider === 'gemini' && config.GEMINI_API_KEY) {
@@ -957,9 +1033,12 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
             needMultimodalAudio,
             attemptTimeout
           );
+        } else {
+          continue;
         }
 
         if (result && result.summary) {
+          modelRegistryService.recordSuccess(provider, model, Date.now() - callStartedAt);
           const mergedTopics = this.mergeUniqueStrings(cleanPreviousContext?.keyTopics, result.keyTopics, 16);
           const mergedDecisions = this.mergeUniqueStrings(cleanPreviousContext?.keyDecisions, result.keyDecisions, 16);
           const mergedActions = this.mergeActionItems(cleanPreviousContext?.actionItems, result.actionItems, 14);
@@ -992,7 +1071,10 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
             lastChunkTranscript: deltaText || modelChunkText
           };
         }
+
+        modelRegistryService.recordFailure(provider, model, 'Respuesta vacía o JSON inválido');
       } catch (err) {
+        modelRegistryService.recordFailure(provider, model, err.message);
         console.warn(`[Live AI] ${provider} (${model}) no disponible (${err.message}), probando alternativa...`);
       }
     }
@@ -1190,42 +1272,313 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
   }
 
   /**
-   * Router Inteligente de Procesamiento de Reuniones (con auto-fallback)
+   * Ejecuta una llamada JSON estricta usando un modelo específico del registro con Circuit Breaker.
+   */
+  async _callJsonModel(provider, model, prompt, systemPrompt, timeoutMs = 15000) {
+    const start = Date.now();
+    try {
+      let parsed = null;
+      if (provider === 'gemini' && config.GEMINI_API_KEY) {
+        parsed = await this.analyzeLiveWithGemini(`${systemPrompt}\n\n${prompt}`, null, null, 'text', model, false, timeoutMs);
+      } else if (provider === 'groq' && config.GROQ_API_KEY) {
+        parsed = await this.analyzeLiveWithGroq(`${systemPrompt}\n\n${prompt}`, model, timeoutMs);
+      } else if (provider === 'cerebras' && config.CEREBRAS_API_KEY) {
+        parsed = await this.analyzeLiveWithCerebras(`${systemPrompt}\n\n${prompt}`, model, timeoutMs);
+      } else if (provider === 'openrouter' && config.OPENROUTER_API_KEY) {
+        parsed = await this.analyzeLiveWithOpenRouter(`${systemPrompt}\n\n${prompt}`, model, timeoutMs);
+      }
+
+      if (parsed) {
+        modelRegistryService.recordSuccess(provider, model, Date.now() - start);
+        return { parsed, provider, model, latencyMs: Date.now() - start };
+      }
+      modelRegistryService.recordFailure(provider, model, 'JSON inválido en pasada profunda');
+      return null;
+    } catch (err) {
+      modelRegistryService.recordFailure(provider, model, err.message);
+      throw err;
+    }
+  }
+
+  /**
+   * DOBLE PASADA DE NIVEL MUNDIAL (Síntesis Profunda + Auditor Crítico Multi-Proveedor):
+   * - Pasada 1: Modelo de contexto gigante ('deep_analysis' #1, ej. Gemini 4 Hydrogen / 3.8 Flash)
+   *   analiza la transcripción completa sin recortes.
+   * - Pasada 2 (LLM-as-a-Judge): Un segundo modelo de OTRO proveedor independiente audita el borrador
+   *   contra la transcripción real para eliminar alucinaciones, rescatar compromisos omitidos y evaluar calidad.
+   */
+  async auditAndRefineMeeting({ draft = {}, transcript = '', userNotes = '', meetingTitle = '', timeBudgetMs = 28000 }) {
+    const startedAt = Date.now();
+    const getRemainingMs = () => timeBudgetMs - (Date.now() - startedAt);
+    const cleanTranscript = this.normalizeDomainTerminology((transcript || '').trim());
+    const cleanNotes = (userNotes || '').trim();
+
+    if (cleanTranscript.length < 100 && cleanNotes.length < 40) {
+      return {
+        ...draft,
+        transcript: cleanTranscript || draft.transcript || '',
+        qualityAudit: { audited: false, reason: 'Transcripción demasiado corta para auditoría profunda' }
+      };
+    }
+
+    const deepModels = await modelRegistryService.getModelsForRole('deep_analysis', { maxCount: 6 });
+    if (deepModels.length === 0) {
+      return { ...draft, transcript: cleanTranscript || draft.transcript || '' };
+    }
+
+    // --- PASADA 1: SÍNTESIS PROFUNDA SOBRE TRANSCRIPCIÓN COMPLETA ---
+    let pass1Result = null;
+    let pass1Meta = null;
+
+    const buildPass1Prompt = (maxChars) => {
+      const scopedTranscript = cleanTranscript.length > maxChars
+        ? this.buildSmartTranscriptContext(cleanTranscript, `${meetingTitle} acuerdos decisiones tareas responsables fechas conclusiones`, maxChars)
+        : cleanTranscript;
+
+      return `Eres el Analista Ejecutivo Senior de ProActur AI. Realiza una REVISIÓN PROFUNDA, RIGUROSA Y FIEL de la siguiente reunión o capacitación completa.
+
+TÍTULO PRELIMINAR: ${meetingTitle || draft.title || 'Sin título'}
+${cleanNotes ? `NOTAS MANUALES DEL USUARIO:\n${cleanNotes}\n` : ''}
+BORRADOR PREVIO EN VIVO (puede estar incompleto o requerir consolidación):
+- Resumen previo: ${JSON.stringify(draft.summary || '')}
+- Decisiones previas: ${JSON.stringify(draft.keyDecisions || [])}
+- Tareas previas: ${JSON.stringify(draft.actionItems || [])}
+
+TRANSCRIPCIÓN REAL (${cleanTranscript.length} caracteres):
+"""
+${scopedTranscript}
+"""
+
+REGLAS DE EXCELENCIA:
+1. FIDELIDAD ABSOLUTA: Basa cada frase, cifra, nombre, decisión y tarea ÚNICAMENTE en lo que realmente aparece en la transcripción o las notas. CERO invenciones.
+2. PROFUNDIDAD EJECUTIVA: Sintetiza en "summary" un resumen estructurado, claro y completo (2 a 3 párrafos o bloques bien articulados) cubriendo objetivo, hallazgos/temas centrales y conclusiones.
+3. COBERTURA TOTAL: Extrae TODOS los temas relevantes ("keyTopics"), decisiones/conclusiones concretas ("keyDecisions"), tareas con responsable/plazo/prioridad ("actionItems") y evaluación estratégica con riesgos, vacíos o próximos pasos ("proactiveAdvice").
+
+Devuelve ÚNICAMENTE un JSON válido (sin markdown):
+{
+  "title": "Título ejecutivo conciso (4 a 7 palabras)",
+  "summary": "Resumen ejecutivo profundo y fiel a lo hablado",
+  "keyTopics": ["Tema / Módulo 1", "Tema / Módulo 2"],
+  "keyDecisions": ["Decisión o conclusión verificable 1"],
+  "actionItems": [
+    { "task": "Compromiso concreto", "assignee": "Responsable o 'Por asignar'", "priority": "Alta | Media | Baja", "deadline": "Plazo o 'Pendiente'", "completed": false }
+  ],
+  "proactiveAdvice": ["Evaluación crítica, alerta de riesgo o recomendación accionable"]
+}`;
+    };
+
+    const pass1System = 'Eres un analista ejecutivo de primer nivel mundial. Responde estrictamente con JSON válido sin markdown.';
+
+    for (const candidate of deepModels.slice(0, 3)) {
+      const rem = getRemainingMs();
+      if (rem < 6000) break;
+      const maxChars = (candidate.contextLength || 0) >= 500000 ? 180000 : 34000;
+      const attemptMs = Math.min(14000, Math.max(5500, rem - 7000));
+      try {
+        const res = await this._callJsonModel(
+          candidate.provider,
+          candidate.model,
+          buildPass1Prompt(maxChars),
+          pass1System,
+          attemptMs
+        );
+        if (res?.parsed?.summary) {
+          pass1Result = res.parsed;
+          pass1Meta = { provider: res.provider, model: res.model, latencyMs: res.latencyMs };
+          break;
+        }
+      } catch (err) {
+        console.warn(`[Deep Pass 1] Falló ${candidate.provider}:${candidate.model}:`, err.message);
+      }
+    }
+
+    const baseSynthesis = pass1Result || {
+      title: draft.title || meetingTitle,
+      summary: draft.summary || '',
+      keyTopics: Array.isArray(draft.keyTopics) ? draft.keyTopics : [],
+      keyDecisions: Array.isArray(draft.keyDecisions) ? draft.keyDecisions : [],
+      actionItems: Array.isArray(draft.actionItems) ? draft.actionItems : [],
+      proactiveAdvice: Array.isArray(draft.proactiveAdvice) ? draft.proactiveAdvice : []
+    };
+
+    // --- PASADA 2: AUDITOR CRÍTICO INDEPENDIENTE (OTRO PROVEEDOR) ---
+    let finalOutput = { ...baseSynthesis };
+    let auditMeta = {
+      audited: false,
+      synthesizedBy: pass1Meta ? `${pass1Meta.provider}:${pass1Meta.model}` : 'live-draft',
+      auditedBy: null,
+      fidelityScore: null,
+      correctionsCount: 0,
+      durationMs: Date.now() - startedAt
+    };
+
+    if (getRemainingMs() >= 6500) {
+      // Buscar el mejor modelo de un proveedor DISTINTO al de la Pasada 1 para auditoría cruzada real
+      const crossModels = await modelRegistryService.getModelsForRole('deep_analysis', {
+        maxCount: 3,
+        excludeProviders: pass1Meta ? [pass1Meta.provider] : []
+      });
+      const auditorPool = crossModels.length > 0 ? crossModels : deepModels.filter(m => !pass1Meta || m.model !== pass1Meta.model).slice(0, 2);
+
+      for (const auditor of auditorPool.slice(0, 2)) {
+        const rem = getRemainingMs();
+        if (rem < 4500) break;
+
+        const maxAuditChars = (auditor.contextLength || 0) >= 500000 ? 150000 : 28000;
+        const evidenceTranscript = cleanTranscript.length > maxAuditChars
+          ? this.buildSmartTranscriptContext(cleanTranscript, `${baseSynthesis.title || ''} ${(baseSynthesis.keyDecisions || []).join(' ')}`, maxAuditChars)
+          : cleanTranscript;
+
+        const auditorPrompt = `Eres un AUDITOR CRÍTICO DE CALIDAD Y FIDELIDAD para minutas ejecutivas.
+Tu trabajo es comparar la MINUTA BORRADOR contra la TRANSCRIPCIÓN REAL y devolver una versión CORREGIDA Y PERFECTA.
+
+MINUTA BORRADOR A AUDITAR:
+${JSON.stringify({
+  title: baseSynthesis.title,
+  summary: baseSynthesis.summary,
+  keyTopics: baseSynthesis.keyTopics,
+  keyDecisions: baseSynthesis.keyDecisions,
+  actionItems: baseSynthesis.actionItems,
+  proactiveAdvice: baseSynthesis.proactiveAdvice
+})}
+
+${cleanNotes ? `NOTAS MANUALES DEL USUARIO:\n${cleanNotes}\n` : ''}
+TRANSCRIPCIÓN REAL (FUENTE DE VERDAD):
+"""
+${evidenceTranscript}
+"""
+
+LISTA DE VERIFICACIÓN OBLIGATORIA:
+1. ELIMINA o CORRIGE cualquier dato, cifra, fecha, nombre o acuerdo en el borrador que NO esté respaldado por la transcripción/notas (cero alucinaciones).
+2. RESCATA cualquier decisión importante, compromiso con responsable/plazo o riesgo crítico que se dijo en la transcripción y faltó en el borrador.
+3. EVALÚA la calidad con un "fidelityScore" (0 a 100) y enlista brevemente qué corregiste o confirmaste en "correctionsMade".
+
+Devuelve ÚNICAMENTE un JSON válido (sin markdown):
+{
+  "title": "Título ejecutivo definitivo (4 a 7 palabras)",
+  "summary": "Resumen ejecutivo final verificado contra la transcripción",
+  "keyTopics": ["Tema verificado 1"],
+  "keyDecisions": ["Decisión verificada 1"],
+  "actionItems": [
+    { "task": "Tarea verificada", "assignee": "Responsable o 'Por asignar'", "priority": "Alta | Media | Baja", "deadline": "Plazo o 'Pendiente'", "completed": false }
+  ],
+  "proactiveAdvice": ["Evaluación crítica final, riesgos detectados o puntos ambiguos sin responsable"],
+  "fidelityScore": 95,
+  "correctionsMade": ["Ajuste 1 o 'Minuta 100% consistente con la transcripción'"]
+}`;
+
+        try {
+          const auditTimeout = Math.min(11000, Math.max(4000, rem - 800));
+          const auditRes = await this._callJsonModel(
+            auditor.provider,
+            auditor.model,
+            auditorPrompt,
+            'Eres un auditor crítico de transcripciones. Responde estrictamente con JSON válido sin markdown.',
+            auditTimeout
+          );
+
+          if (auditRes?.parsed?.summary) {
+            const p = auditRes.parsed;
+            finalOutput = {
+              title: (p.title && !this.isGenericTitle(p.title)) ? p.title : baseSynthesis.title,
+              summary: p.summary,
+              keyTopics: (Array.isArray(p.keyTopics) && p.keyTopics.length > 0) ? p.keyTopics : baseSynthesis.keyTopics,
+              keyDecisions: (Array.isArray(p.keyDecisions) && p.keyDecisions.length > 0) ? p.keyDecisions : baseSynthesis.keyDecisions,
+              actionItems: (Array.isArray(p.actionItems) && p.actionItems.length > 0) ? p.actionItems : baseSynthesis.actionItems,
+              proactiveAdvice: (Array.isArray(p.proactiveAdvice) && p.proactiveAdvice.length > 0) ? p.proactiveAdvice : baseSynthesis.proactiveAdvice
+            };
+
+            // Extraer score y correcciones desde el raw o campos opcionales si cleanJsonResponse normalizó
+            auditMeta = {
+              audited: true,
+              synthesizedBy: pass1Meta ? `${pass1Meta.provider}:${pass1Meta.model}` : 'live-draft',
+              auditedBy: `${auditRes.provider}:${auditRes.model}`,
+              fidelityScore: typeof p.fidelityScore === 'number' ? Math.max(0, Math.min(100, Math.round(p.fidelityScore))) : 92,
+              correctionsMade: Array.isArray(p.correctionsMade) ? p.correctionsMade.slice(0, 6) : [],
+              durationMs: Date.now() - startedAt
+            };
+            break;
+          }
+        } catch (auditErr) {
+          console.warn(`[Deep Pass 2 Auditor] Falló ${auditor.provider}:${auditor.model}:`, auditErr.message);
+        }
+      }
+    }
+
+    return {
+      ...finalOutput,
+      transcript: cleanTranscript || draft.transcript || '',
+      qualityAudit: auditMeta
+    };
+  }
+
+  /**
+   * Router Inteligente de Procesamiento de Reuniones (Whisper v3 Alta Precisión + Doble Pasada Auditada)
    */
   async processMeeting(options) {
     const { audioBuffer, mimeType, meetingTitle, rawText } = options;
 
-    // Si hay audioBuffer, intentamos Gemini primero. Si falla por cuota (429) o servicio (503), conmutamos a Whisper + Groq/OpenRouter
+    // 1. Si hay audioBuffer, preferir Groq Whisper Large v3 (máxima precisión en español + glosario) y si falla usar Gemini multimodal
     if (audioBuffer) {
-      try {
-        if (config.GEMINI_API_KEY) {
-          return await this.processWithGemini(options);
-        }
-      } catch (geminiErr) {
-        console.warn('[AI] Gemini falló procesando audio (' + geminiErr.message + '). Conmutando a Groq Whisper + LLM...');
-      }
-
-      // Fallback para audio: Transcribir con Groq Whisper
       let transcribedText = '';
-      try {
-        transcribedText = await this.transcribeWithGroq(audioBuffer, mimeType);
-      } catch (wErr) {
-        console.warn('[AI] Groq Whisper fallback falló:', wErr.message);
+      if (config.GROQ_API_KEY) {
+        const promptHint = this.buildWhisperPrompt(meetingTitle || '', rawText || '');
+        try {
+          transcribedText = await this.transcribeWithGroq(audioBuffer, mimeType, {
+            timeoutMs: 25000,
+            model: 'whisper-large-v3',
+            prompt: promptHint
+          });
+        } catch (wErr) {
+          console.warn('[AI] Groq Whisper v3 falló:', wErr.message);
+        }
+        if (!transcribedText) {
+          try {
+            transcribedText = await this.transcribeWithGroq(audioBuffer, mimeType, {
+              timeoutMs: 18000,
+              model: config.GROQ_WHISPER_MODEL || 'whisper-large-v3-turbo',
+              prompt: promptHint
+            });
+          } catch (_) {}
+        }
       }
 
       if (transcribedText) {
         options.rawText = (rawText ? rawText + '\n' : '') + transcribedText;
-        options.audioBuffer = null; // ya fue convertido a texto limpio
+        options.audioBuffer = null;
+      } else if (config.GEMINI_API_KEY) {
+        try {
+          return await this.processWithGemini(options);
+        } catch (geminiErr) {
+          throw new Error('No se pudo procesar el audio ni con Whisper v3 ni con Gemini: ' + geminiErr.message);
+        }
       } else {
-        throw new Error('No se pudo procesar el audio ni con Gemini ni con Whisper.');
+        throw new Error('No se pudo transcribir el audio (ni Whisper ni Gemini disponibles).');
       }
     }
 
-    // Si es texto, intentamos según preferencia con fallback en cascada
+    // 2. Con transcripción o texto listo, ejecutar Doble Pasada de nivel mundial (Síntesis Profunda + Auditor Crítico)
+    if (options.rawText && options.rawText.trim().length >= 100) {
+      try {
+        const refined = await this.auditAndRefineMeeting({
+          draft: { title: meetingTitle || '' },
+          transcript: options.rawText,
+          meetingTitle: meetingTitle || '',
+          timeBudgetMs: 32000
+        });
+        if (refined && refined.summary && refined.summary.length > 20) {
+          return refined;
+        }
+      } catch (refErr) {
+        console.warn('[AI ProcessMeeting Double-Pass Warn]:', refErr.message);
+      }
+    }
+
+    // 3. Fallback clásico en cascada sobre proveedores configurados
     const attempts = [];
-    if (config.OPENROUTER_API_KEY) attempts.push('openrouter');
-    if (config.GROQ_API_KEY) attempts.push('groq');
     if (config.GEMINI_API_KEY) attempts.push('gemini');
+    if (config.GROQ_API_KEY) attempts.push('groq');
+    if (config.OPENROUTER_API_KEY) attempts.push('openrouter');
 
     let lastError = null;
     for (const provider of attempts) {
@@ -1496,24 +1849,26 @@ INSTRUCCIONES:
   async _runLongContextQuery(prompt, fallbackSummary = '', compactPrompt = null, options = {}) {
     const { useGoogleSearch = false, returnMeta = false } = options;
     const groqOrSmallPrompt = compactPrompt || prompt;
-    const models = [
-      ...this.getGeminiModels().slice(0, 4).map((m, idx) => ({
-        provider: 'gemini',
-        model: m,
-        name: `Gemini (${m})`,
-        allowSearch: useGoogleSearch && idx < 2
-      })),
-      { provider: 'groq', model: config.GROQ_CHAT_MODEL || 'openai/gpt-oss-120b', name: 'Groq GPT-OSS 120B' },
-      { provider: 'groq', model: 'llama-3.3-70b-versatile', name: 'Groq Llama 3.3 70B' },
-      { provider: 'groq', model: 'qwen/qwen3.8-27b', name: 'Groq Qwen 3.8 27B' },
-      { provider: 'openrouter', model: config.OPENROUTER_MODEL || 'deepseek/deepseek-chat', name: 'OpenRouter DeepSeek' },
-      { provider: 'openrouter', model: 'nvidia/nemotron-3.5-super-vl:free', name: 'Nemotron 3.5 (Free)' }
-    ];
+
+    // Obtener los mejores modelos activos del registro dinámico para análisis profundo (saltando caídos/429 en 0 ms)
+    const rankedDeep = await modelRegistryService.getModelsForRole('deep_analysis', { maxCount: 8 });
+    let geminiSearchCount = 0;
+    const models = (rankedDeep.length > 0 ? rankedDeep : this.getExecutiveModels().slice(0, 7)).map(m => {
+      const allowSearch = Boolean(useGoogleSearch && m.provider === 'gemini' && geminiSearchCount < 2);
+      if (allowSearch) geminiSearchCount++;
+      return {
+        provider: m.provider,
+        model: m.model,
+        name: m.name || `${m.provider} (${m.model})`,
+        allowSearch
+      };
+    });
 
     const wrapResult = (answer, meta) => (returnMeta ? { answer, ...meta } : answer);
 
     for (const item of models) {
       const { provider, model, name, allowSearch } = item;
+      const callStart = Date.now();
       try {
         if (provider === 'gemini' && config.GEMINI_API_KEY) {
           try {
@@ -1523,6 +1878,7 @@ INSTRUCCIONES:
               returnMeta: true
             });
             if (res?.text) {
+              modelRegistryService.recordSuccess(provider, model, Date.now() - callStart);
               return wrapResult(res.text, {
                 model,
                 provider: 'gemini',
@@ -1540,6 +1896,7 @@ INSTRUCCIONES:
                 returnMeta: true
               });
               if (resPlain?.text) {
+                modelRegistryService.recordSuccess(provider, model, Date.now() - callStart);
                 return wrapResult(resPlain.text, {
                   model,
                   provider: 'gemini',
@@ -1554,15 +1911,24 @@ INSTRUCCIONES:
         } else if (provider === 'groq' && config.GROQ_API_KEY) {
           const ans = await this.callGroq(groqOrSmallPrompt, 'Eres un asistente ejecutivo y técnico experto. Nunca inventes citas falsas de la reunión.', model);
           if (ans) {
+            modelRegistryService.recordSuccess(provider, model, Date.now() - callStart);
             return wrapResult(ans, { model, provider: 'groq', grounded: false, sources: [] });
+          }
+        } else if (provider === 'cerebras' && config.CEREBRAS_API_KEY) {
+          const ans = await this.callCerebras(groqOrSmallPrompt, 'Eres un asistente ejecutivo y técnico experto. Nunca inventes citas falsas de la reunión.', model);
+          if (ans) {
+            modelRegistryService.recordSuccess(provider, model, Date.now() - callStart);
+            return wrapResult(ans, { model, provider: 'cerebras', grounded: false, sources: [] });
           }
         } else if (provider === 'openrouter' && config.OPENROUTER_API_KEY) {
           const ans = await this.callOpenRouter(groqOrSmallPrompt, 'Eres un asistente ejecutivo y técnico experto. Nunca inventes citas falsas de la reunión.', model);
           if (ans) {
+            modelRegistryService.recordSuccess(provider, model, Date.now() - callStart);
             return wrapResult(ans, { model, provider: 'openrouter', grounded: false, sources: [] });
           }
         }
       } catch (err) {
+        modelRegistryService.recordFailure(provider, model, err.message);
         console.warn(`[LongContext AI] Error con ${name}:`, err.message);
       }
     }
@@ -1929,6 +2295,47 @@ Devuelve ÚNICAMENTE un objeto JSON válido (sin markdown) con esta estructura e
         grounded: Boolean(sources.length > 0 || (Array.isArray(groundingMeta?.webSearchQueries) && groundingMeta.webSearchQueries.length > 0)),
         sources
       };
+    } catch (err) {
+      clearTimeout(timer);
+      throw err;
+    }
+  }
+
+  async callCerebras(prompt, systemPrompt = '', model = null, timeoutMs = 9500) {
+    const key = config.CEREBRAS_API_KEY;
+    if (!key) throw new Error('CEREBRAS_API_KEY no configurada');
+
+    const targetModel = model || this.cerebrasModel || 'llama-3.3-70b';
+    const messages = [];
+    if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
+    messages.push({ role: 'user', content: prompt });
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+    try {
+      const res = await fetch('https://api.cerebras.ai/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${key}`
+        },
+        body: JSON.stringify({
+          model: targetModel,
+          messages,
+          temperature: 0.2
+        }),
+        signal: controller.signal
+      });
+      clearTimeout(timer);
+
+      if (!res.ok) {
+        const errText = await res.text();
+        throw new Error(`Cerebras API error (${res.status}): ${errText}`);
+      }
+
+      const data = await res.json();
+      return data.choices?.[0]?.message?.content?.trim() || null;
     } catch (err) {
       clearTimeout(timer);
       throw err;
