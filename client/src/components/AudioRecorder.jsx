@@ -827,7 +827,7 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
     const currentFullTranscript = fullTranscriptRef.current || current.transcript || '';
     const speechDelta = speechDeltaRef.current.trim();
 
-    // Extraer atómicamente los fragmentos PCM acumulados desde el último envío (sin perder audio si tarda)
+    // Extraer atómicamente los fragmentos PCM acumulados desde el último envío (tope 16s por ciclo para mantener payloads ligeros)
     let drainedChunks = [];
     let drainedSamples = 0;
     if (pcmBufferRef.current && pcmBufferRef.current.length > 0 && pcmSampleCountRef.current > (forceFlush ? 4000 : 8000)) {
@@ -835,6 +835,11 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
       drainedSamples = pcmSampleCountRef.current;
       pcmBufferRef.current = [];
       pcmSampleCountRef.current = 0;
+      const maxSendSamples = 16000 * 16;
+      while (drainedSamples > maxSendSamples && drainedChunks.length > 1) {
+        const dropped = drainedChunks.shift();
+        drainedSamples -= dropped.length;
+      }
     }
 
     const hasPcmAudio = drainedSamples > 0;
@@ -877,13 +882,13 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
     }
 
     const controller = new AbortController();
-    const timeoutMs = 20000;
+    const timeoutMs = 25000;
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
       const payload = {
         title: current.title || 'Reunión en Vivo',
-        transcript: currentFullTranscript.slice(-12000),
+        transcript: currentFullTranscript.slice(-6000),
         newTranscriptChunk: speechDelta,
         userNotes: userNotesText,
         previousContext: {
@@ -1027,10 +1032,17 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
         createdAt: sessionCreatedAtRef.current
       }, forceFlush);
     } catch (err) {
-      // Si falló la red o timeout, re-encolar el audio PCM para reintentar en el próximo ciclo (hasta tope 35s)
-      if (hasPcmAudio && pcmSampleCountRef.current < 16000 * 20) {
-        pcmBufferRef.current = [...drainedChunks, ...pcmBufferRef.current];
-        pcmSampleCountRef.current += drainedSamples;
+      // Si falló la red o timeout, re-encolar el audio PCM con tope estricto de 18s para evitar bola de nieve
+      if (hasPcmAudio) {
+        const combined = [...drainedChunks, ...pcmBufferRef.current];
+        let total = drainedSamples + pcmSampleCountRef.current;
+        const maxRetrySamples = 16000 * 18;
+        while (total > maxRetrySamples && combined.length > 1) {
+          const dropped = combined.shift();
+          total -= dropped.length;
+        }
+        pcmBufferRef.current = combined;
+        pcmSampleCountRef.current = total;
       }
       if (speechDelta) {
         speechDeltaRef.current = (speechDelta + ' ' + speechDeltaRef.current).trim();
@@ -1044,6 +1056,8 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
       }
     } finally {
       clearTimeout(timeoutId);
+      // Reiniciar reloj al terminar/abortar para respetar el intervalo completo y evitar tormentas de reintentos inmediatos
+      lastLiveAnalysisTimeRef.current = Date.now();
       isAnalyzingRef.current = false;
       setIsAnalyzingLive(false);
     }

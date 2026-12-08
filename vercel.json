@@ -2,6 +2,11 @@
   "version": 2,
   "buildCommand": "npm --prefix client install && npm --prefix client run build",
   "outputDirectory": "client/dist",
+  "functions": {
+    "api/index.js": {
+      "maxDuration": 60
+    }
+  },
   "crons": [
     {
       "path": "/api/keep-alive",

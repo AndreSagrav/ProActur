@@ -620,10 +620,13 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
 `;
   }
 
-  async transcribeWithGroq(audioBuffer, mimeType = 'audio/webm') {
+  async transcribeWithGroq(audioBuffer, mimeType = 'audio/webm', timeoutMs = 12000) {
     if (!config.GROQ_API_KEY || !audioBuffer || audioBuffer.length < 400) {
       return '';
     }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
       const FormData = require('form-data');
@@ -658,8 +661,11 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
       const response = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
         method: 'POST',
         headers: headers,
-        body: buffer
+        body: buffer,
+        signal: controller.signal
       });
+
+      clearTimeout(timer);
 
       if (!response.ok) {
         const errText = await response.text();
@@ -672,17 +678,18 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
       console.log(`[Groq Whisper OK]: Transcritos ${text.length} caracteres`);
       return text;
     } catch (err) {
-      console.warn('[Groq Whisper Warn]:', err.message);
+      clearTimeout(timer);
+      console.warn('[Groq Whisper Warn]:', err.name === 'AbortError' ? `Timeout (${timeoutMs}ms)` : err.message);
       return '';
     }
   }
 
-async analyzeLiveWithGroq(prompt, specificModel = null) {
+  async analyzeLiveWithGroq(prompt, specificModel = null, timeoutMs = 5500) {
     const key = config.GROQ_API_KEY;
     if (!key) throw new Error('GROQ_API_KEY no configurada');
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 9000);
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
 
     const modelToUse = specificModel || config.GROQ_CHAT_MODEL || 'openai/gpt-oss-120b';
 
@@ -720,12 +727,12 @@ async analyzeLiveWithGroq(prompt, specificModel = null) {
     }
   }
 
-  async analyzeLiveWithOpenRouter(prompt, specificModel = null) {
+  async analyzeLiveWithOpenRouter(prompt, specificModel = null, timeoutMs = 5500) {
     const key = config.OPENROUTER_API_KEY;
     if (!key) throw new Error('OPENROUTER_API_KEY no configurada');
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 9000);
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
 
     const modelToUse = specificModel || this.openRouterModel || 'nvidia/nemotron-3.5-super-vl:free';
 
@@ -762,7 +769,7 @@ async analyzeLiveWithGroq(prompt, specificModel = null) {
     }
   }
 
-  async analyzeLiveWithGemini(prompt, audioBuffer, mimeType, activeTranscript, requestedModel = null, forceAudio = false) {
+  async analyzeLiveWithGemini(prompt, audioBuffer, mimeType, activeTranscript, requestedModel = null, forceAudio = false, timeoutMs = 5500) {
     const key = config.GEMINI_API_KEY;
     if (!key) throw new Error('GEMINI_API_KEY no configurada');
 
@@ -784,7 +791,7 @@ async analyzeLiveWithGroq(prompt, specificModel = null) {
       parts.push({ text: prompt });
 
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 9000);
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
 
       try {
         const response = await fetch(endpoint, {
@@ -826,6 +833,11 @@ async analyzeLiveWithGroq(prompt, specificModel = null) {
   }
 
   async analyzeLiveMeeting({ meetingTitle, transcript, newTranscriptChunk, userNotes, audioBuffer, mimeType, previousContext }) {
+    const startedAt = Date.now();
+    // Presupuesto estricto de tiempo total (14s) para responder siempre por debajo del timeout del cliente (25s) y Vercel
+    const TOTAL_LIVE_BUDGET_MS = 14000;
+    const getRemainingMs = () => TOTAL_LIVE_BUDGET_MS - (Date.now() - startedAt);
+
     const cleanPreviousContext = this.sanitizePreviousContext(previousContext);
     const cleanMeetingTitle = (meetingTitle && !this.isPoisonedLiveItem(meetingTitle))
       ? this.normalizeDomainTerminology(meetingTitle)
@@ -834,10 +846,11 @@ async analyzeLiveWithGroq(prompt, specificModel = null) {
     let speechDelta = (newTranscriptChunk || '').trim();
     let whisperText = '';
 
-    // 1. Transcribir SIEMPRE el nuevo fragmento de audio entrante (sin bloqueo por longitud previa)
+    // 1. Transcribir SIEMPRE el nuevo fragmento de audio entrante con timeout acotado (5.5s)
     if (audioBuffer && audioBuffer.length >= 400) {
       try {
-        const rawWhisper = await this.transcribeWithGroq(audioBuffer, mimeType);
+        const whisperTimeout = Math.min(5500, Math.max(2500, getRemainingMs()));
+        const rawWhisper = await this.transcribeWithGroq(audioBuffer, mimeType, whisperTimeout);
         whisperText = this.filterWhisperHallucinations(rawWhisper);
         if (whisperText) {
           console.log('[Whisper Live Delta]', whisperText.substring(0, 120));
@@ -883,28 +896,67 @@ async analyzeLiveWithGroq(prompt, specificModel = null) {
       };
     }
 
-    const recentTranscript = fullAccumulatedTranscript.slice(-10000);
+    // Mantener contexto reciente compacto (4500 chars) para minimizar latencia sin perder el historial completo en fullAccumulatedTranscript
+    const recentTranscript = fullAccumulatedTranscript.slice(-4500);
     const prompt = this.buildLivePrompt(cleanMeetingTitle || cleanPreviousContext?.title, recentTranscript, deltaText, cleanPreviousContext, notesText);
 
-    // 4. Fallback en cascada sobre modelos ejecutivos
-    let executiveModels = this.getExecutiveModels();
-    if (!deltaText && !baseTranscript && audioBuffer && config.GEMINI_API_KEY) {
-      executiveModels = [
-        { provider: 'gemini', model: 'gemini-3.6-flash', name: 'Gemini Multimodal' },
-        ...executiveModels.filter(m => m.provider !== 'gemini')
-      ];
-    }
+    // 4. Selección rápida de modelos en vivo:
+    // - Si ya hay texto (Whisper / SpeechRecognition / notas), priorizar Groq LPU (~1s) antes que Gemini
+    // - Si no hay texto pero sí audio, usar máximo 2 modelos Gemini multimodales rápidos
+    const needMultimodalAudio = Boolean(!deltaText && !notesText && audioBuffer);
+    const groqPrimary = config.GROQ_CHAT_MODEL || 'openai/gpt-oss-120b';
+    const rawLiveModels = needMultimodalAudio
+      ? [
+          { provider: 'gemini', model: 'gemini-3.5-flash-lite', name: 'Gemini 3.5 Flash Lite (Audio)' },
+          { provider: 'gemini', model: 'gemini-3.6-flash', name: 'Gemini 3.6 Flash (Audio)' },
+          ...(recentTranscript ? [{ provider: 'groq', model: groqPrimary, name: 'Groq Primary' }] : [])
+        ]
+      : [
+          { provider: 'groq', model: groqPrimary, name: 'Groq Primary' },
+          { provider: 'groq', model: 'qwen/qwen3.8-27b', name: 'Groq Qwen 3.8 27B' },
+          { provider: 'groq', model: 'openai/gpt-oss-20b', name: 'Groq GPT-OSS 20B' },
+          { provider: 'gemini', model: 'gemini-3.5-flash-lite', name: 'Gemini 3.5 Flash Lite' },
+          { provider: 'gemini', model: 'gemini-3.6-flash', name: 'Gemini 3.6 Flash' },
+          { provider: 'openrouter', model: 'nvidia/nemotron-3.5-super-vl:free', name: 'Nemotron 3.5 Super VL (Free)' }
+        ];
 
-    for (const item of executiveModels) {
+    const seenModels = new Set();
+    const liveModels = rawLiveModels.filter(m => {
+      const k = `${m.provider}:${m.model}`;
+      if (seenModels.has(k)) return false;
+      seenModels.add(k);
+      return true;
+    });
+
+    for (const item of liveModels) {
+      const remaining = getRemainingMs();
+      if (remaining < 1800) {
+        console.warn(`[Live AI] Presupuesto de tiempo alcanzado (${Date.now() - startedAt}ms), pasando a respaldo determinista.`);
+        break;
+      }
+
       const { provider, model } = item;
+      const attemptTimeout = Math.min(
+        (provider === 'gemini' && needMultimodalAudio) ? 6000 : 4800,
+        Math.max(1800, remaining - 300)
+      );
+
       try {
         let result = null;
         if (provider === 'groq' && config.GROQ_API_KEY) {
-          result = await this.analyzeLiveWithGroq(prompt, model);
+          result = await this.analyzeLiveWithGroq(prompt, model, attemptTimeout);
         } else if (provider === 'openrouter' && config.OPENROUTER_API_KEY) {
-          result = await this.analyzeLiveWithOpenRouter(prompt, model);
+          result = await this.analyzeLiveWithOpenRouter(prompt, model, attemptTimeout);
         } else if (provider === 'gemini' && config.GEMINI_API_KEY) {
-          result = await this.analyzeLiveWithGemini(prompt, audioBuffer, mimeType, deltaText || recentTranscript, model, !deltaText);
+          result = await this.analyzeLiveWithGemini(
+            prompt,
+            needMultimodalAudio ? audioBuffer : null,
+            mimeType,
+            deltaText || recentTranscript || notesText,
+            model,
+            needMultimodalAudio,
+            attemptTimeout
+          );
         }
 
         if (result && result.summary) {
