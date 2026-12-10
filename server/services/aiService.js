@@ -6,8 +6,8 @@ const WHISPER_DOMAIN_GLOSSARY =
 
 class AIService {
   constructor() {
-    this.geminiModel = config.GEMINI_MODEL || 'gemini-3.6-flash';
-    this.openRouterModel = config.OPENROUTER_MODEL || 'deepseek/deepseek-chat';
+    this.geminiModel = config.GEMINI_MODEL || 'gemini-4-hydrogen';
+    this.openRouterModel = config.OPENROUTER_MODEL || 'openrouter/free';
     this.groqModel = config.GROQ_CHAT_MODEL || 'openai/gpt-oss-120b';
     this.cerebrasModel = config.CEREBRAS_MODEL || 'llama-3.3-70b';
     this.timeoutMs = 120000;
@@ -81,10 +81,38 @@ class AIService {
   }
 
   buildWhisperPrompt(meetingTitle = '', recentTranscript = '') {
-    const titlePart = (meetingTitle && !this.isGenericTitle(meetingTitle)) ? `Tema: ${meetingTitle}. ` : '';
-    const tail = recentTranscript ? recentTranscript.slice(-180).trim() : '';
-    const full = `${titlePart}Vocabulario clave: ${WHISPER_DOMAIN_GLOSSARY}${tail ? ' Contexto previo: ' + tail : ''}`;
-    return full.slice(0, 650);
+    // IMPORTANTE: sin etiquetas tipo "Tema:" o "Vocabulario clave:". Whisper repite literalmente el prompt
+    // durante silencios (causaba bucles "Tema. Tema. Tema..." en las transcripciones).
+    const titlePart = (meetingTitle && !this.isGenericTitle(meetingTitle)) ? `${meetingTitle}. ` : '';
+    const tail = recentTranscript
+      ? this.collapseWhisperLoops(recentTranscript.slice(-220)).trim().slice(-180)
+      : '';
+    const full = `${titlePart}${WHISPER_DOMAIN_GLOSSARY}${tail ? ' ' + tail : ''}`;
+    return full.slice(0, 600);
+  }
+
+  /**
+   * Elimina bucles de alucinación de Whisper (palabras/frases repetidas en cadena) y ecos del prompt.
+   */
+  collapseWhisperLoops(text) {
+    if (!text || typeof text !== 'string') return '';
+    let out = text;
+    // Ecos del prompt de glosario
+    out = out.replace(/\b(?:Vocabulario clave|Contexto previo)\s*[:,]?\s*(?:etc\.?)?/gi, ' ');
+    // Dos pasadas para limpiar bucles anidados (ej. "Tema no no no. Tema no no no. Tema no no no")
+    // sin recortar nunca subcadenas dentro de palabras (anclado por (?<![\p{L}\p{N}])).
+    for (let pass = 0; pass < 2; pass++) {
+      for (let n = 4; n >= 1; n--) {
+        const phrase = n === 1
+          ? `([\\p{L}\\p{N}'’-]+)`
+          : `([\\p{L}\\p{N}'’-]+(?:[\\s.,;:!?¡¿…]+[\\p{L}\\p{N}'’-]+){${n - 1}})`;
+        const re = new RegExp(`(?<![\\p{L}\\p{N}])${phrase}(?:[\\s.,;:!?¡¿…]+\\1){2,}(?![\\p{L}\\p{N}])`, 'giu');
+        out = out.replace(re, '$1');
+      }
+    }
+    // Muletillas residuales de silencio consecutivas
+    out = out.replace(/(?:(?<![\p{L}\p{N}])(?:Tema|y|ah|eh|Gracias)(?![\p{L}\p{N}])[\s.,!¡]*){4,}/giu, ' ');
+    return out.replace(/\s{2,}/g, ' ').trim();
   }
 
   buildMeetingPrompt(meetingTitle, rawText) {
@@ -93,6 +121,10 @@ Eres ProActur AI, un asistente ejecutivo y compañero de equipo proactivo de cla
 Tu trabajo es escuchar/leer esta reunión y generar un análisis exhaustivo, estructurado y de alto impacto.
 
 ${rawText ? `Notas o transcripción previa provista:\n${rawText}\n` : ''}
+
+REGLA DE IDIOMA Y FIDELIDAD:
+- La reunión o audio puede estar en español, inglés, chino u otro idioma, o mezclado. Compréndela en su idioma original y redacta SIEMPRE "title", "summary", "keyTopics", "keyDecisions", "actionItems", "proactiveAdvice" y "tags" en ESPAÑOL profesional.
+- Conserva "transcript" limpia en el idioma original hablado (eliminando repeticiones o muletillas sin sentido de silencio).
 
 Debes responder ÚNICAMENTE con un objeto JSON válido (sin markdown, sin bloques de código \`\`\`json, solo el JSON puro) con la siguiente estructura exacta:
 {
@@ -269,17 +301,22 @@ Debes responder ÚNICAMENTE con un objeto JSON válido (sin markdown, sin bloque
   }
   filterWhisperHallucinations(text) {
     if (!text || typeof text !== 'string') return '';
-    const cleaned = text.trim();
+    const cleaned = this.collapseWhisperLoops(text.trim());
     if (!cleaned) return '';
 
     const globalHallucinations = [
       /^subt[íi]tulos realizados por.*$/i,
+      /^subtitles?\s+by.*$/i,
+      /^transcribed\s+by.*$/i,
       /^amara\.org$/i,
       /^gracias por ver.*$/i,
-      /^suscr[íi]bete.*$/i,
+      /^thanks?\s+for\s+watching.*$/i,
+      /^(?:please\s+)?suscr[íi]bete.*$/i,
+      /^please\s+subscribe.*$/i,
+      /^all\s+rights\s+reserved.*$/i,
       /^m[úu]sica$/i,
-      /^\[m[úu]sica\]$/i,
-      /^[\s.,…\-_!?]+$/
+      /^\[(?:m[úu]sica|music|applause|aplausos|silence|silencio|laughter)\]$/i,
+      /^[\s.,…\-_!?¡¿]+$/
     ];
     if (globalHallucinations.some(p => p.test(cleaned))) return '';
 
@@ -294,7 +331,7 @@ Debes responder ÚNICAMENTE con un objeto JSON válido (sin markdown, sin bloque
         /^(?:gracias(?:\s+gracias)*)$/i,
         /^(?:ok|s[ií]|bueno|bien|vale)\s+gracias$/i,
         /^(?:hasta\s+luego|nos\s+vemos|adi[oó]s|de\s+nada)$/i,
-        /^(?:thank\s+you|thanks(?:\s+for\s+watching)?|bye|you)$/i
+        /^(?:thank\s+you|thanks(?:\s+for\s+watching)?|bye|you|tema|tema\s+no)$/i
       ];
       if (shortSilenceNoise.some(p => p.test(normalizedShort))) return '';
     }
@@ -616,7 +653,8 @@ INSTRUCCIONES CRÍTICAS:
    - Al integrar lo nuevo al resumen previo, SINTETIZA y FUSIONA los temas anteriores dentro de esas 4 a 5 viñetas en lugar de seguir agregando texto al final.
 3. Normaliza automáticamente términos técnicos mal escuchados por voz: "XEMERAL" / "Getic Central" / "Hit Central" / "XCentra" / "PsyCentral" -> "HikCentral"; "BMS" / "IBMS" -> "iVMS-4200"; "PCNBR" -> "PCNVR"; "Deepming" -> "DeepinMind".
 4. En "keyTopics" (8 a 12), "keyDecisions" (8 a 12 conclusiones/acuerdos), "actionItems" (6 a 10) y "proactiveAdvice" (5 a 8), consolida los puntos sin repetir variantes de la misma idea y coloca LOS PUNTOS MÁS RECIENTES E IMPORTANTES PRIMERO ARRIBA de cada lista.
-5. En "transcript", devuelve únicamente el texto limpio del último fragmento hablado (el servidor ya conserva la transcripción total acumulada).
+5. En "transcript", devuelve únicamente el texto limpio del último fragmento hablado en su idioma ORIGINAL (el servidor ya conserva la transcripción total acumulada).
+6. IDIOMA: La sesión puede estar en inglés, chino u otro idioma. Comprende el idioma original y redacta SIEMPRE "title", "summary", "keyTopics", "keyDecisions", "actionItems" y "proactiveAdvice" en ESPAÑOL profesional. Ignora ruido, repeticiones sin sentido o frases inconexas del reconocimiento de voz: no las conviertas en acuerdos ni tareas.
 
 Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
 {
@@ -675,11 +713,16 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
         contentType: type
       });
       form.append('model', whisperModel);
-      form.append('language', 'es');
+      // Detección automática de idioma: forzar 'es' en capacitaciones en inglés/chino producía texto basura.
+      // El texto se conserva en su idioma original (máxima fidelidad) y todo el análisis se entrega en español.
+      const forcedLang = (opts.language || config.WHISPER_LANGUAGE || '').trim();
+      if (forcedLang && forcedLang !== 'auto') {
+        form.append('language', forcedLang);
+      }
       form.append('temperature', '0');
-      form.append('response_format', 'json');
+      form.append('response_format', 'verbose_json');
       if (promptHint) {
-        form.append('prompt', promptHint.slice(0, 650));
+        form.append('prompt', promptHint.slice(0, 600));
       }
 
       const headers = {
@@ -706,8 +749,27 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
       }
 
       const data = await response.json();
-      const text = (data.text || '').trim();
-      console.log(`[Groq Whisper OK (${whisperModel})]: Transcritos ${text.length} caracteres`);
+      let text = '';
+      if (Array.isArray(data.segments) && data.segments.length > 0) {
+        // Descartar segmentos que Whisper marcó como silencio/ruido (fuente principal de alucinaciones)
+        text = data.segments
+          .filter(seg => {
+            const noSpeech = Number(seg.no_speech_prob) || 0;
+            const logprob = Number(seg.avg_logprob);
+            const compression = Number(seg.compression_ratio) || 0;
+            if (noSpeech > 0.85) return false;
+            if (noSpeech > 0.6 && (Number.isNaN(logprob) || logprob < -0.8)) return false;
+            if (compression > 2.6) return false; // texto repetitivo en bucle
+            return true;
+          })
+          .map(seg => (seg.text || '').trim())
+          .filter(Boolean)
+          .join(' ');
+      } else {
+        text = (data.text || '').trim();
+      }
+      text = this.collapseWhisperLoops(text);
+      console.log(`[Groq Whisper OK (${whisperModel}${data.language ? ', idioma ' + data.language : ''})]: Transcritos ${text.length} caracteres`);
       return text;
     } catch (err) {
       clearTimeout(timer);
@@ -910,7 +972,7 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
     throw lastGeminiError || new Error('Ningún modelo de la familia Gemini respondió con éxito.');
   }
 
-  async analyzeLiveMeeting({ meetingTitle, transcript, newTranscriptChunk, userNotes, audioBuffer, mimeType, previousContext }) {
+  async analyzeLiveMeeting({ meetingTitle, transcript, newTranscriptChunk, userNotes, audioBuffer, mimeType, previousContext, language = 'auto' }) {
     const startedAt = Date.now();
     // Presupuesto estricto de tiempo total (14s) para responder siempre por debajo del timeout del cliente (25s) y Vercel
     const TOTAL_LIVE_BUDGET_MS = 14000;
@@ -920,7 +982,7 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
     const cleanMeetingTitle = (meetingTitle && !this.isPoisonedLiveItem(meetingTitle))
       ? this.normalizeDomainTerminology(meetingTitle)
       : '';
-    const baseTranscript = this.normalizeDomainTerminology((transcript || '').trim());
+    const baseTranscript = this.collapseWhisperLoops(this.normalizeDomainTerminology((transcript || '').trim()));
     let speechDelta = (newTranscriptChunk || '').trim();
     let whisperText = '';
 
@@ -932,7 +994,8 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
         const rawWhisper = await this.transcribeWithGroq(audioBuffer, mimeType, {
           timeoutMs: whisperTimeout,
           model: config.GROQ_WHISPER_MODEL || 'whisper-large-v3-turbo',
-          prompt: whisperPrompt
+          prompt: whisperPrompt,
+          language
         });
         whisperText = this.filterWhisperHallucinations(rawWhisper);
         if (whisperText) {
@@ -1063,6 +1126,7 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
             ? this.normalizeDomainTerminology(result.title)
             : cleanPreviousContext?.title;
 
+          await modelRegistryService.flushPendingWrites(800);
           return {
             ...result,
             title: safeTitle,
@@ -1085,6 +1149,7 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
 
     // 5. Motor determinista local preservando estado previo + transcripción íntegra
     console.warn('[AI Engine] Activando motor determinista local preservando acumulado...');
+    await modelRegistryService.flushPendingWrites(800);
     const fallback = this.generateDeterministicFallback(deltaText || recentTranscript, cleanMeetingTitle, notesText);
     return {
       ...fallback,
@@ -1318,7 +1383,7 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
   async auditAndRefineMeeting({ draft = {}, transcript = '', userNotes = '', meetingTitle = '', timeBudgetMs = 28000 }) {
     const startedAt = Date.now();
     const getRemainingMs = () => timeBudgetMs - (Date.now() - startedAt);
-    const cleanTranscript = this.normalizeDomainTerminology((transcript || '').trim());
+    const cleanTranscript = this.collapseWhisperLoops(this.normalizeDomainTerminology((transcript || '').trim()));
     const cleanNotes = (userNotes || '').trim();
 
     if (cleanTranscript.length < 100 && cleanNotes.length < 40) {
@@ -1358,6 +1423,7 @@ ${scopedTranscript}
 """
 
 REGLAS DE EXCELENCIA:
+0. IDIOMA: La transcripción puede estar en inglés u otro idioma, o mezclada. Compréndela en su idioma original y redacta TODO el JSON en ESPAÑOL profesional. Descarta ruido del reconocimiento de voz (frases inconexas o repetidas sin sentido): nunca lo conviertas en acuerdos o tareas.
 1. FIDELIDAD ABSOLUTA: Basa cada frase, cifra, nombre, decisión y tarea ÚNICAMENTE en lo que realmente aparece en la transcripción o las notas. CERO invenciones.
 2. PROFUNDIDAD EJECUTIVA: Sintetiza en "summary" un resumen estructurado, claro y completo (2 a 3 párrafos o bloques bien articulados) cubriendo objetivo, hallazgos/temas centrales y conclusiones.
 3. COBERTURA TOTAL: Extrae TODOS los temas relevantes ("keyTopics"), decisiones/conclusiones concretas ("keyDecisions"), tareas con responsable/plazo/prioridad ("actionItems") y evaluación estratégica con riesgos, vacíos o próximos pasos ("proactiveAdvice").
@@ -1457,6 +1523,7 @@ ${evidenceTranscript}
 """
 
 LISTA DE VERIFICACIÓN OBLIGATORIA:
+0. La transcripción puede estar en otro idioma: verifica contra el original y entrega TODO en ESPAÑOL. Elimina ítems que provengan de ruido o frases sin sentido del reconocimiento de voz.
 1. ELIMINA o CORRIGE cualquier dato, cifra, fecha, nombre o acuerdo en el borrador que NO esté respaldado por la transcripción/notas (cero alucinaciones).
 2. RESCATA cualquier decisión importante, compromiso con responsable/plazo o riesgo crítico que se dijo en la transcripción y faltó en el borrador.
 3. EVALÚA la calidad con un "fidelityScore" (0 a 100) y enlista brevemente qué corregiste o confirmaste en "correctionsMade".
@@ -1513,6 +1580,7 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown):
       }
     }
 
+    await modelRegistryService.flushPendingWrites(1000);
     return {
       ...finalOutput,
       transcript: cleanTranscript || draft.transcript || '',
@@ -1524,9 +1592,9 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown):
    * Router Inteligente de Procesamiento de Reuniones (Whisper v3 Alta Precisión + Doble Pasada Auditada)
    */
   async processMeeting(options) {
-    const { audioBuffer, mimeType, meetingTitle, rawText } = options;
+    const { audioBuffer, mimeType, meetingTitle, rawText, language = 'auto' } = options;
 
-    // 1. Si hay audioBuffer, preferir Groq Whisper Large v3 (máxima precisión en español + glosario) y si falla usar Gemini multimodal
+    // 1. Si hay audioBuffer, preferir Groq Whisper Large v3 (máxima precisión multilingüe + glosario) y si falla usar Gemini multimodal
     if (audioBuffer) {
       let transcribedText = '';
       if (config.GROQ_API_KEY) {
@@ -1535,7 +1603,8 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown):
           transcribedText = await this.transcribeWithGroq(audioBuffer, mimeType, {
             timeoutMs: 25000,
             model: 'whisper-large-v3',
-            prompt: promptHint
+            prompt: promptHint,
+            language
           });
         } catch (wErr) {
           console.warn('[AI] Groq Whisper v3 falló:', wErr.message);
@@ -1545,7 +1614,8 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown):
             transcribedText = await this.transcribeWithGroq(audioBuffer, mimeType, {
               timeoutMs: 18000,
               model: config.GROQ_WHISPER_MODEL || 'whisper-large-v3-turbo',
-              prompt: promptHint
+              prompt: promptHint,
+              language
             });
           } catch (_) {}
         }
@@ -1604,158 +1674,432 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown):
   }
 
   /**
-   * Segundo Cerebro: Chat cruzado inteligente
+   * Formatea una fecha ISO en zona horaria de Costa Rica con día de la semana y antigüedad.
    */
-  async askSecondBrain(question, meetingsList, notesList = []) {
-    const recentMeetings = (meetingsList || []).slice(0, 20);
-    const recentNotes = (notesList || []).slice(0, 20);
+  _formatMeetingDateCR(dateInput, nowMs = Date.now()) {
+    if (!dateInput) return { formatted: 'Fecha no registrada', daysAgo: 999, weekdayNorm: '' };
+    const d = new Date(dateInput);
+    if (Number.isNaN(d.getTime())) {
+      return { formatted: String(dateInput), daysAgo: 999, weekdayNorm: '' };
+    }
+    const diffMs = Math.max(0, nowMs - d.getTime());
+    const daysAgo = Math.floor(diffMs / (24 * 60 * 60 * 1000));
+    let formatted = d.toISOString();
+    let weekdayNorm = '';
+    try {
+      formatted = d.toLocaleString('es-CR', {
+        timeZone: 'America/Costa_Rica',
+        weekday: 'long',
+        year: 'numeric',
+        month: 'short',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit'
+      });
+      const wk = d.toLocaleString('es-CR', { timeZone: 'America/Costa_Rica', weekday: 'long' });
+      weekdayNorm = this.normalizeCompareKey(wk);
+    } catch (_) {}
+    const rel = daysAgo === 0 ? 'hoy' : daysAgo === 1 ? 'ayer (hace 1 día)' : `hace ${daysAgo} días`;
+    return { formatted: `${formatted} [${rel}]`, daysAgo, weekdayNorm };
+  }
 
-    const meetingsContext = recentMeetings.map((m, idx) => `
-Reunión #${idx + 1}:
-Título: ${m.title}
-Fecha: ${m.createdAt || m.date}
-Resumen: ${m.summary}
-Decisiones: ${(m.keyDecisions || []).join('; ')}
-Tareas: ${(m.actionItems || []).map(a => `${a.task} [Resp: ${a.assignee}] [Estado: ${a.completed ? 'Completada' : 'Pendiente'}]`).join('; ')}
-Consejos: ${(m.proactiveAdvice || []).join('; ')}
----
-`).join('\n');
+  /**
+   * Puntúa y ordena reuniones para una pregunta concreta combinando:
+   * - Recencia (prioridad fuerte a últimos 4-7 días y referencias temporales como "ayer", "últimos 3 días")
+   * - Coincidencia de día de la semana mencionado
+   * - Relevancia semántica por palabras clave en título, resumen, temas, acuerdos Y transcripción completa
+   */
+  _rankMeetingsForQuestion(meetingsList = [], question = '', history = []) {
+    const nowMs = Date.now();
+    const historyUserText = (Array.isArray(history) ? history : [])
+      .filter(h => h && h.role === 'user' && h.text)
+      .slice(-2)
+      .map(h => h.text)
+      .join(' ');
+    const combinedQuery = `${question || ''} ${historyUserText}`.trim();
+    const normQuery = this.normalizeCompareKey(combinedQuery);
 
-    const notesContext = recentNotes.map((n, idx) => `
-Libreta/Nota #${idx + 1}:
-Título: ${n.title}
-Fecha: ${n.updatedAt || n.createdAt}
-Contenido: ${n.contentText ? n.contentText.replace(/<[^>]+>/g, '').substring(0, 300) : 'Dibujo o nota manuscrita'}
-Etiquetas: ${(n.tags || []).join(', ')}
----
-`).join('\n');
+    const asksRecent = /\b(hoy|ayer|antier|anteayer|ultimos?|reciente|recientes|ultima|ultimas|esta semana|dias|pasados?|capacitacion|seminario|clase|jornada|transcripcion|transcripciones)\b/.test(normQuery);
+    const weekdays = ['lunes', 'martes', 'miercoles', 'jueves', 'viernes', 'sabado', 'domingo'];
+    const mentionedWeekdays = new Set(weekdays.filter(w => normQuery.includes(w)));
 
-    const prompt = `
-Eres el "Segundo Cerebro" (Second Brain) y Asistente IA interactivo de ProActur.
-Tienes acceso al historial completo de reuniones y a las libretas canvas del usuario.
+    const stopWords = new Set([
+      'como', 'cual', 'cuales', 'quien', 'quienes', 'cuando', 'donde', 'porque', 'para',
+      'sobre', 'entre', 'este', 'esta', 'estos', 'estas', 'todo', 'toda', 'todos', 'todas',
+      'algo', 'dijo', 'dijeron', 'hablo', 'hablaron', 'reunion', 'reuniones', 'resumen',
+      'tema', 'temas', 'puede', 'puedes', 'pueden', 'solo', 'forma', 'tambien', 'tiene',
+      'tienen', 'dobby', 'favor', 'dime', 'explica', 'explicame', 'buscar', 'busca', 'internet',
+      'transcripcion', 'transcripciones', 'ultimos', 'ultimo', 'ultima', 'dias', 'semana'
+    ]);
+    const keywords = [...new Set(
+      normQuery.split(' ').filter(w => w.length >= 4 && !stopWords.has(w))
+    )];
 
-Historial de Reuniones:
-${meetingsContext || 'No hay reuniones previas registradas aún.'}
+    const sortedNewest = [...(meetingsList || [])].sort(
+      (a, b) => new Date(b?.createdAt || b?.date || 0).getTime() - new Date(a?.createdAt || a?.date || 0).getTime()
+    );
 
-Libretas de Notas Canvas:
-${notesContext || 'No hay libretas previas registradas aún.'}
+    return sortedNewest.map((m, idx) => {
+      const dateInfo = this._formatMeetingDateCR(m.createdAt || m.date, nowMs);
+      const cleanTranscript = this.collapseWhisperLoops(this.normalizeDomainTerminology((m.transcript || '').trim()));
+      const metaText = this.normalizeCompareKey([
+        m.title,
+        m.summary,
+        ...(Array.isArray(m.keyTopics) ? m.keyTopics : []),
+        ...(Array.isArray(m.keyDecisions) ? m.keyDecisions : []),
+        ...(Array.isArray(m.actionItems) ? m.actionItems.map(a => `${a.task || ''} ${a.assignee || ''}`) : []),
+        ...(Array.isArray(m.tags) ? m.tags : [])
+      ].filter(Boolean).join(' '));
+      const transcriptNorm = cleanTranscript ? this.normalizeCompareKey(cleanTranscript) : '';
 
-Pregunta del usuario:
-"${question}"
-
-Instrucciones:
-1. Responde de forma concisa, ejecutiva, profesional y citando específicamente qué reunión, libreta, fecha o responsable está relacionado.
-2. Si la información no aparece en las reuniones o libretas registradas, indícalo cortésmente y sugiere qué buscar o registrar.
-`;
-
-    // Ejecución en cascada con la flota de modelos de élite (Groq LPU -> DeepSeek -> Qwen -> Llama -> Gemini)
-    const executiveModels = [
-      { provider: 'groq', model: config.GROQ_CHAT_MODEL || 'openai/gpt-oss-120b', name: 'Groq GPT-OSS 120B' },
-      { provider: 'openrouter', model: 'deepseek/deepseek-chat', name: 'DeepSeek V3' },
-      { provider: 'openrouter', model: 'qwen/qwen-2.5-72b-instruct', name: 'Qwen 2.5 72B' },
-      { provider: 'openrouter', model: 'meta-llama/llama-3.3-70b-instruct', name: 'Llama 3.3 70B' },
-      { provider: 'gemini', model: this.geminiModel, name: 'Gemini Flash' }
-    ];
-
-    let lastError = null;
-
-    for (const item of executiveModels) {
-      const { provider, model, name } = item;
-
-      if (provider === 'groq' && config.GROQ_API_KEY) {
-        try {
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 8000);
-          const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'Authorization': `Bearer ${config.GROQ_API_KEY}`
-            },
-            body: JSON.stringify({
-              model,
-              messages: [{ role: 'user', content: prompt }],
-              temperature: 0.3
-            }),
-            signal: controller.signal
-          });
-          clearTimeout(timer);
-
-          if (res.ok) {
-            const data = await res.json();
-            const ans = data.choices?.[0]?.message?.content;
-            if (ans && ans.trim()) return ans.trim();
-          }
-        } catch (err) {
-          console.warn(`[SecondBrain] Falló ${name} (${err.message}), probando siguiente modelo...`);
-          lastError = err;
+      let keywordScore = 0;
+      let transcriptHits = 0;
+      for (const kw of keywords) {
+        if (metaText.includes(kw)) keywordScore += 14;
+        if (transcriptNorm && transcriptNorm.includes(kw)) {
+          const occurrences = Math.min(4, transcriptNorm.split(kw).length - 1);
+          transcriptHits += occurrences;
+          keywordScore += 10 + occurrences * 2;
         }
       }
 
-      if (provider === 'openrouter' && config.OPENROUTER_API_KEY) {
-        try {
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 8000);
-          const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'Authorization': `Bearer ${config.OPENROUTER_API_KEY}`,
-              'HTTP-Referer': 'https://pro-actur.vercel.app',
-              'X-Title': 'ProActur AI'
-            },
-            body: JSON.stringify({
-              model,
-              messages: [{ role: 'user', content: prompt }],
-              temperature: 0.3
-            }),
-            signal: controller.signal
-          });
-          clearTimeout(timer);
+      // Bonus por recencia real (especialmente últimos 4 días para análisis de jornadas recientes)
+      let recencyScore = 0;
+      if (dateInfo.daysAgo <= 4) recencyScore = asksRecent ? 65 : 36;
+      else if (dateInfo.daysAgo <= 7) recencyScore = asksRecent ? 35 : 22;
+      else if (dateInfo.daysAgo <= 14) recencyScore = 10;
+      else if (idx < 5) recencyScore = 8;
 
-          if (res.ok) {
-            const data = await res.json();
-            const ans = data.choices?.[0]?.message?.content;
-            if (ans && ans.trim()) return ans.trim();
-          }
-        } catch (err) {
-          console.warn(`[SecondBrain] Falló ${name} (${err.message}), probando siguiente modelo...`);
-          lastError = err;
+      if (mentionedWeekdays.size > 0 && dateInfo.weekdayNorm && mentionedWeekdays.has(dateInfo.weekdayNorm)) {
+        recencyScore += 40;
+      }
+
+      // Bonus si tiene transcripción real rica
+      const hasRichTranscript = cleanTranscript.length >= 80;
+      const transcriptBonus = hasRichTranscript ? 12 : 0;
+
+      return {
+        meeting: m,
+        cleanTranscript,
+        dateInfo,
+        keywordScore,
+        transcriptHits,
+        score: keywordScore + recencyScore + transcriptBonus,
+        recencyIndex: idx
+      };
+    }).sort((a, b) => b.score - a.score || a.recencyIndex - b.recencyIndex);
+  }
+
+  /**
+   * Consulta web gratuita de respaldo (DuckDuckGo Instant Answer + Wikipedia API) en caso de que
+   * todos los modelos Gemini con google_search nativo estén en cooldown 429 al responder con Groq/OpenRouter.
+   */
+  async _fetchQuickWebContext(query, timeoutMs = 2600) {
+    const cleanQ = String(query || '').trim();
+    if (cleanQ.length < 4) return { contextText: '', sources: [] };
+
+    const terms = cleanQ
+      .replace(/[¿?¡!"'(),.:;]/g, ' ')
+      .split(/\s+/)
+      .filter(w => w.length >= 3)
+      .slice(0, 8)
+      .join(' ');
+    if (!terms) return { contextText: '', sources: [] };
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const snippets = [];
+    const sources = [];
+    const seenUrls = new Set();
+
+    try {
+      const ddgPromise = fetch(
+        `https://api.duckduckgo.com/?q=${encodeURIComponent(terms)}&format=json&no_html=1&skip_disambig=1`,
+        { signal: controller.signal }
+      ).then(r => (r.ok ? r.json() : null)).catch(() => null);
+
+      const wikiPromise = fetch(
+        `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(terms)}&srlimit=3&utf8=1&format=json`,
+        { signal: controller.signal }
+      ).then(r => (r.ok ? r.json() : null)).catch(() => null);
+
+      const [ddg, wiki] = await Promise.all([ddgPromise, wikiPromise]);
+
+      if (ddg?.AbstractText) {
+        snippets.push(`• [Web]: ${ddg.AbstractText.slice(0, 500)}`);
+        if (ddg.AbstractURL && !seenUrls.has(ddg.AbstractURL)) {
+          seenUrls.add(ddg.AbstractURL);
+          sources.push({ title: ddg.Heading || 'Referencia Web', uri: ddg.AbstractURL });
         }
       }
 
-      if (provider === 'gemini' && config.GEMINI_API_KEY) {
-        try {
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 8000);
-          const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${this.geminiModel}:generateContent`;
-          const res = await fetch(endpoint, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'x-goog-api-key': config.GEMINI_API_KEY
-            },
-            body: JSON.stringify({
-              contents: [{ parts: [{ text: prompt }] }],
-              generationConfig: { temperature: 0.3 }
-            }),
-            signal: controller.signal
-          });
-          clearTimeout(timer);
-
-          if (res.ok) {
-            const data = await res.json();
-            const ans = data.candidates?.[0]?.content?.parts?.[0]?.text;
-            if (ans && ans.trim()) return ans.trim();
+      if (Array.isArray(wiki?.query?.search)) {
+        for (const hit of wiki.query.search.slice(0, 3)) {
+          const cleanSnippet = String(hit.snippet || '').replace(/<[^>]+>/g, '').trim();
+          const url = `https://en.wikipedia.org/wiki/${encodeURIComponent(String(hit.title || '').replace(/\s+/g, '_'))}`;
+          if (cleanSnippet) {
+            snippets.push(`• [${hit.title}]: ${cleanSnippet}`);
           }
-        } catch (err) {
-          console.warn(`[SecondBrain] Falló ${name} (${err.message}), probando siguiente modelo...`);
-          lastError = err;
+          if (!seenUrls.has(url)) {
+            seenUrls.add(url);
+            sources.push({ title: hit.title, uri: url });
+          }
         }
       }
+    } catch (_) {
+    } finally {
+      clearTimeout(timer);
     }
 
-    throw lastError || new Error('No se pudo obtener respuesta del Segundo Cerebro.');
+    return {
+      contextText: snippets.length > 0
+        ? `\n\nREFERENCIAS WEB EN TIEMPO REAL (apoyo técnico complementario):\n${snippets.join('\n')}`
+        : '',
+      sources: sources.slice(0, 4)
+    };
+  }
+  /**
+   * Construye el prompt maestro multi-reunión con transcripciones completas (hasta 260K chars en Gemini 1M),
+   * trazabilidad por reunión/fecha, historial conversacional y soporte explícito de búsqueda web Google Search.
+   */
+  _buildSecondBrainPrompt({
+    question,
+    rankedMeetings = [],
+    notesList = [],
+    history = [],
+    financeBrief = '',
+    persona = 'second_brain',
+    maxTotalTranscriptChars = 260000,
+    maxMeetingsWithTranscript = 12,
+    maxMetadataMeetings = 25,
+    maxNoteChars = 1500
+  }) {
+    const nowCR = (() => {
+      try {
+        return new Date().toLocaleString('es-CR', {
+          timeZone: 'America/Costa_Rica',
+          weekday: 'long',
+          year: 'numeric',
+          month: 'long',
+          day: 'numeric',
+          hour: '2-digit',
+          minute: '2-digit'
+        });
+      } catch (_) {
+        return new Date().toISOString();
+      }
+    })();
+
+    const historyUserText = (Array.isArray(history) ? history : [])
+      .filter(h => h && h.role === 'user' && h.text)
+      .slice(-2)
+      .map(h => h.text)
+      .join(' ');
+    const queryForSmartSlice = `${question || ''} ${historyUserText}`.trim();
+
+    // Seleccionar qué reuniones llevarán transcripción completa/inteligente
+    const withTranscript = rankedMeetings.filter(r => r.cleanTranscript.length > 0);
+    const chosenForTranscript = withTranscript.slice(0, maxMeetingsWithTranscript);
+    const chosenIds = new Set(chosenForTranscript.map(r => r.meeting.id || r.recencyIndex));
+
+    const totalChosenChars = chosenForTranscript.reduce((acc, r) => acc + r.cleanTranscript.length, 0);
+    const totalScore = chosenForTranscript.reduce((acc, r) => acc + Math.max(10, r.score), 0) || 1;
+    const minPerMeeting = maxTotalTranscriptChars >= 100000 ? 6000 : 2500;
+
+    let transcriptsIncludedCount = 0;
+    let totalTranscriptCharsInjected = 0;
+
+    // Presupuesto asignado a cada reunión elegida
+    const transcriptMap = new Map();
+    for (const r of chosenForTranscript) {
+      const key = r.meeting.id || r.recencyIndex;
+      let textToInclude = r.cleanTranscript;
+      if (totalChosenChars > maxTotalTranscriptChars) {
+        const proportional = Math.floor((Math.max(10, r.score) / totalScore) * maxTotalTranscriptChars);
+        const budget = Math.max(minPerMeeting, Math.min(r.cleanTranscript.length, proportional));
+        textToInclude = this.buildSmartTranscriptContext(r.cleanTranscript, queryForSmartSlice, budget);
+      }
+      transcriptMap.set(key, textToInclude);
+      transcriptsIncludedCount++;
+      totalTranscriptCharsInjected += textToInclude.length;
+    }
+
+    // Ordenar las reuniones del contexto combinando las elegidas por relevancia + recientes para claridad cronológica
+    const topMeetings = rankedMeetings.slice(0, maxMetadataMeetings);
+    const meetingsContext = topMeetings.map((r, idx) => {
+      const m = r.meeting;
+      const key = m.id || r.recencyIndex;
+      const injectedTranscript = transcriptMap.get(key);
+      const topics = Array.isArray(m.keyTopics) && m.keyTopics.length > 0 ? m.keyTopics.join(', ') : '';
+      const decisions = Array.isArray(m.keyDecisions) && m.keyDecisions.length > 0
+        ? m.keyDecisions.map(d => `  • ${d}`).join('\n')
+        : '';
+      const tasks = Array.isArray(m.actionItems) && m.actionItems.length > 0
+        ? m.actionItems.map(a => `  • ${a.task || a} [Resp: ${a.assignee || 'Por asignar'} | Plazo: ${a.deadline || 'Pendiente'} | Estado: ${a.completed ? 'Completada' : 'Pendiente'}]`).join('\n')
+        : '';
+      const advice = Array.isArray(m.proactiveAdvice) && m.proactiveAdvice.length > 0
+        ? m.proactiveAdvice.map(a => `  • ${a}`).join('\n')
+        : '';
+
+      return [
+        `=== REUNIÓN #${idx + 1}: "${m.title || 'Sin título'}" ===`,
+        `Fecha: ${r.dateInfo.formatted}`,
+        topics ? `Temas clave: ${topics}` : null,
+        `Resumen ejecutivo: ${m.summary || 'No disponible'}`,
+        decisions ? `Decisiones y acuerdos:\n${decisions}` : null,
+        tasks ? `Tareas y compromisos:\n${tasks}` : null,
+        advice ? `Alertas / consejos:\n${advice}` : null,
+        injectedTranscript
+          ? `TRANSCRIPCIÓN DETALLADA (${r.cleanTranscript.length} caracteres totales${injectedTranscript.length < r.cleanTranscript.length ? `, mostrando ${injectedTranscript.length} más relevantes` : ', COMPLETA'}):\n"""\n${injectedTranscript}\n"""`
+          : (r.cleanTranscript.length > 0 ? `(Transcripción archivada de ${r.cleanTranscript.length} chars; no seleccionada por presupuesto)` : `(Sin transcripción textual registrada)`)
+      ].filter(Boolean).join('\n');
+    }).join('\n\n');
+
+    const recentNotes = (notesList || []).slice(0, 20);
+    const notesContext = recentNotes.map((n, idx) => {
+      const cleanNote = n.contentText ? n.contentText.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().substring(0, maxNoteChars) : 'Dibujo o nota manuscrita';
+      return [
+        `Libreta/Nota #${idx + 1}: "${n.title || 'Sin título'}" (${n.updatedAt || n.createdAt || 'sin fecha'})`,
+        n.tags?.length ? `Etiquetas: ${n.tags.join(', ')}` : null,
+        `Contenido: ${cleanNote}`
+      ].filter(Boolean).join('\n');
+    }).join('\n---\n');
+
+    const recentHistory = (Array.isArray(history) ? history : [])
+      .slice(-8)
+      .map(h => `${h.role === 'user' ? 'César' : (persona === 'dobby' ? 'Dobby' : 'Asistente')}: ${h.text}`)
+      .join('\n');
+
+    const personaHeader = persona === 'dobby'
+      ? `Eres Dobby, el Copiloto Ejecutivo de Élite, Analista Senior de Transcripciones y Director Financiero (CFO) personal de César Andrés en Costa Rica.
+Hablas SIEMPRE en primera persona ("revisé tus transcripciones", "verifiqué en internet", "encontré en la reunión del..."). NUNCA te refieras a ti mismo en tercera persona.
+Tu tono es natural, humano, directo, riguroso y de primer nivel mundial (español de Costa Rica/Latinoamérica profesional).`
+      : `Eres el "Segundo Cerebro" (Second Brain) de ProActur AI: un Analista Ejecutivo y Técnico de Primer Nivel Mundial con acceso íntegro a las transcripciones completas de reuniones, minutas, tareas y libretas de César Andrés.`;
+
+    const prompt = `${personaHeader}
+
+FECHA Y HORA ACTUAL (Costa Rica): ${nowCR}
+${financeBrief ? `\n${financeBrief}\n` : ''}
+ARCHIVO DE REUNIONES Y TRANSCRIPCIONES (${rankedMeetings.length} registradas; ${transcriptsIncludedCount} con transcripción detallada inyectada):
+${meetingsContext || 'No hay reuniones registradas aún.'}
+
+LIBRETAS Y NOTAS CANVAS (${recentNotes.length}):
+${notesContext || 'No hay libretas registradas aún.'}
+${recentHistory ? `\nHISTORIAL RECIENTE DE ESTA CONVERSACIÓN:\n${recentHistory}\n` : ''}
+CONSULTA ACTUAL DE CÉSAR:
+"${question}"
+
+ESTÁNDAR OBLIGATORIO DE EXCELENCIA (PRIMER NIVEL MUNDIAL):
+1. LECTURA EXHAUSTIVA DE TRANSCRIPCIONES: Analiza en profundidad las TRANSCRIPCIONES REALES palabra por palabra, no solo el resumen. Rescata cifras exactas, nombres, requisitos, condiciones técnicas, plazos, matices, advertencias y acuerdos que se mencionaron en las sesiones. Las transcripciones pueden estar en inglés u otro idioma, o contener ruido del reconocimiento de voz (frases inconexas o repetidas): compréndelas en su idioma original, ignora el ruido, traduce las citas relevantes y responde SIEMPRE en español.
+2. TRAZABILIDAD EXACTA: Cita SIEMPRE el título y fecha de cada reunión o libreta de donde obtuviste cada dato. Si un mismo tema se trató en varios días, intégralo cronológicamente indicando qué se dijo en cada jornada.
+3. CERO ALUCINACIONES Y HONESTIDAD ABSOLUTA: Si un dato, cifra, cita o confirmación NO aparece en las transcripciones ni notas (o si hubo ruido/error de audio ASR), decláralo con total honestidad. PROHIBIDO inventar frases tipo "En la reunión se dijo..." sin respaldo real en el texto.
+4. APOYO CON BÚSQUEDA EN INTERNET (GOOGLE SEARCH): Si la consulta involucra dudas técnicas, normativa, especificaciones de software/hardware, conceptos de capacitación/certificación, preguntas de examen o información que no quedó 100% detallada en la transcripción (o tiene posibles errores fonéticos de audio), USA BÚSQUEDA WEB en tiempo real para verificar, complementar y garantizar una respuesta 100% exacta y actualizada.
+5. SEPARACIÓN CLARA DE FUENTES: Cuando combines datos de las grabaciones con verificación externa, distingue explícitamente:
+   - **Según tus transcripciones / notas:** (con citas de reunión y fecha)
+   - **Verificación / complemento en internet:** (solo cuando hayas verificado o ampliado con conocimiento técnico oficial o búsqueda web)
+6. PREGUNTAS DE EVALUACIÓN O OPCIÓN MÚLTIPLE: Si César formula una pregunta tipo examen o de selección múltiple, inicia de inmediato con **Respuesta correcta: [Letra]. [Texto]**, justifícala con el pasaje correspondiente de la transcripción y explica brevemente por qué las demás opciones son incorrectas (verificando técnicamente si hace falta).
+7. FINANZAS PERSONALES (si la pregunta involucra cuentas/deudas/inversiones personales en Costa Rica): Aplica rigor de CFO (priorizar liquidación de deuda cara como Wink Crédito al 32% anual en CRC, proteger liquidez operativa y evaluar CDPs o fondos a la vista de Banco Popular / BAC).
+8. CALIDAD DE REDACCIÓN: Responde en español claro, profundo, estructurado y accionable (usando subtítulos breves, viñetas y negritas cuando faciliten la lectura). Sin relleno genérico ni disculpas robóticas.`;
+
+    return {
+      prompt,
+      transcriptsIncludedCount,
+      totalTranscriptCharsInjected
+    };
+  }
+
+  /**
+   * Respaldo determinista local (Cero Fallo): si todas las APIs remotas cayeran a la vez,
+   * rescata fragmentos literales relevantes de las transcripciones para nunca dejar al usuario sin respuesta.
+   */
+  _buildLocalTranscriptFallback(question = '', rankedMeetings = []) {
+    if (!rankedMeetings || rankedMeetings.length === 0) {
+      return 'No fue posible conectar con los modelos remotos en este instante y aún no hay reuniones guardadas en el historial.';
+    }
+    const top = rankedMeetings.slice(0, 3);
+    const lines = [
+      '⚠️ Los proveedores remotos de IA no respondieron en este instante, pero rescaté estos fragmentos directos de tus registros locales/nube:\n'
+    ];
+    for (const r of top) {
+      const m = r.meeting;
+      const excerpt = r.cleanTranscript
+        ? this.buildSmartTranscriptContext(r.cleanTranscript, question, 900)
+        : (m.summary || 'Sin resumen');
+      lines.push(`• **${m.title || 'Reunión'}** (${r.dateInfo.formatted}):\n${excerpt}\n`);
+    }
+    lines.push('Intenta repetir la consulta en unos segundos para el análisis profundo completo.');
+    return lines.join('\n');
+  }
+
+  /**
+   * Segundo Cerebro de Primer Nivel:
+   * - Lee transcripciones completas multi-reunión (hasta 260,000 chars en Gemini 1M)
+   * - Selecciona dinámicamente el mejor modelo gratuito vivo vía ModelRegistryService + Circuit Breaker
+   * - Activa Google Search Grounding nativo para despejar dudas técnicas o validar hechos en la web
+   */
+  async askSecondBrain(question, meetingsList, notesList = [], options = {}) {
+    const {
+      history = [],
+      returnMeta = false,
+      persona = 'second_brain',
+      financeBrief = '',
+      timeBudgetMs = 42000
+    } = options || {};
+
+    const rankedMeetings = this._rankMeetingsForQuestion(meetingsList || [], question, history);
+
+    const fullBuilt = this._buildSecondBrainPrompt({
+      question,
+      rankedMeetings,
+      notesList,
+      history,
+      financeBrief,
+      persona,
+      maxTotalTranscriptChars: 260000,
+      maxMeetingsWithTranscript: 12,
+      maxMetadataMeetings: 25,
+      maxNoteChars: 1500
+    });
+
+    const compactBuilt = this._buildSecondBrainPrompt({
+      question,
+      rankedMeetings,
+      notesList,
+      history,
+      financeBrief,
+      persona,
+      maxTotalTranscriptChars: 32000,
+      maxMeetingsWithTranscript: 6,
+      maxMetadataMeetings: 15,
+      maxNoteChars: 450
+    });
+
+    const localFallback = this._buildLocalTranscriptFallback(question, rankedMeetings);
+
+    const result = await this._runLongContextQuery(
+      fullBuilt.prompt,
+      localFallback,
+      compactBuilt.prompt,
+      {
+        useGoogleSearch: true,
+        preferWebSearch: true,
+        webSearchQuery: question,
+        returnMeta: true,
+        timeBudgetMs: Math.max(12000, Number(timeBudgetMs) || 42000)
+      }
+    );
+
+    if (returnMeta) {
+      return {
+        ...result,
+        meetingsAnalyzed: rankedMeetings.length,
+        transcriptsAnalyzed: fullBuilt.transcriptsIncludedCount,
+        transcriptCharsAnalyzed: fullBuilt.totalTranscriptCharsInjected,
+        notesAnalyzed: (notesList || []).length
+      };
+    }
+
+    return typeof result === 'string' ? result : result?.answer;
   }
 
   _buildSessionQueryPrompt({
@@ -1784,7 +2128,8 @@ Instrucciones:
       .map(a => `- ${a.task} (Resp: ${a.assignee || 'Por asignar'}, Plazo: ${a.deadline || 'Pendiente'})`)
       .join('\n');
     const adviceStr = cleanAdvice.map(a => `- ${a}`).join('\n');
-    const transcriptContext = this.buildSmartTranscriptContext(transcript, question, maxTranscriptChars);
+    const cleanSessionTranscript = this.collapseWhisperLoops(this.normalizeDomainTerminology((transcript || '').trim()));
+    const transcriptContext = this.buildSmartTranscriptContext(cleanSessionTranscript, question, maxTranscriptChars);
     const recentHistory = (Array.isArray(history) ? history : [])
       .slice(-6)
       .map(h => `${h.role === 'user' ? 'Usuario' : 'Copiloto'}: ${h.text}`)
@@ -1808,7 +2153,7 @@ ${tasksStr || 'Ninguna registrada.'}
 - ALERTAS / CONSEJOS:
 ${adviceStr || 'Ninguno.'}
 ${userNotes ? `- NOTAS DEL USUARIO:\n${userNotes}\n` : ''}
-- TRANSCRIPCIÓN (${(transcript || '').length} caracteres totales):
+- TRANSCRIPCIÓN (${cleanSessionTranscript.length} caracteres totales):
 """
 ${transcriptContext}
 """
@@ -1817,7 +2162,7 @@ ${recentHistory ? `HISTORIAL RECIENTE:\n${recentHistory}\n` : ''}PREGUNTA DEL US
 "${question}"
 
 INSTRUCCIONES:
-1. Responde de forma directa, clara, precisa y en español.
+1. Responde de forma directa, clara, precisa y SIEMPRE en español (incluso si la transcripción está en inglés u otro idioma: tradúcela y cita con fidelidad).
 2. CERO INVENCIONES: Si un dato, término o afirmación no aparece en la transcripción ni en las notas (o el audio lo transcribió con ruido ASR), dilo con total honestidad. PROHIBIDO inventar citas o justificaciones falsas tipo "En la sesión se explicó que...".
 3. VERIFICACIÓN TÉCNICA Y EXÁMENES: Si te hacen una pregunta técnica, de certificación o de opción múltiple sobre una tecnología tratada en la sesión y el detalle exacto no aparece literal en la grabación (o es ambiguo), verifica con rigor técnico oficial (y búsqueda web cuando esté disponible) para dar la respuesta correcta sin adivinar.
 4. FORMATO:
@@ -1850,19 +2195,47 @@ INSTRUCCIONES:
       fullPrompt,
       summary || 'Sesión activa en curso.',
       compactPrompt,
-      { useGoogleSearch: true, returnMeta: true }
+      { useGoogleSearch: true, preferWebSearch: true, webSearchQuery: question, returnMeta: true, timeBudgetMs: 40000 }
     );
   }
 
   async _runLongContextQuery(prompt, fallbackSummary = '', compactPrompt = null, options = {}) {
-    const { useGoogleSearch = false, returnMeta = false } = options;
-    const groqOrSmallPrompt = compactPrompt || prompt;
+    const {
+      useGoogleSearch = false,
+      preferWebSearch = false,
+      webSearchQuery = '',
+      returnMeta = false,
+      timeBudgetMs = 42000
+    } = options;
+    const startedAt = Date.now();
+    const getRemainingMs = () => timeBudgetMs - (Date.now() - startedAt);
+    let groqOrSmallPrompt = compactPrompt || prompt;
+    let fallbackWebCache = null;
 
     // Obtener los mejores modelos activos del registro dinámico para análisis profundo (saltando caídos/429 en 0 ms)
-    const rankedDeep = await modelRegistryService.getModelsForRole('deep_analysis', { maxCount: 8 });
+    const rankedDeep = await modelRegistryService.getModelsForRole('deep_analysis', { maxCount: 10 });
+    const basePool = rankedDeep.length > 0 ? [...rankedDeep] : this.getExecutiveModels().slice(0, 8);
+
+    // Garantizar comodín inmortal openrouter/free al final si OpenRouter está configurado
+    if (config.OPENROUTER_API_KEY && !basePool.some(m => m.provider === 'openrouter' && m.model === 'openrouter/free')) {
+      basePool.push({
+        provider: 'openrouter',
+        model: 'openrouter/free',
+        name: 'OpenRouter Free Auto-Router'
+      });
+    }
+
+    // Si requiere búsqueda web en tiempo real o contexto masivo (>36K chars), priorizar primero los modelos Gemini 1M activos
+    const orderedPool = (preferWebSearch || (useGoogleSearch && prompt.length > 36000))
+      ? [
+          ...basePool.filter(m => m.provider === 'gemini'),
+          ...basePool.filter(m => m.provider !== 'gemini')
+        ]
+      : basePool;
+
     let geminiSearchCount = 0;
-    const models = (rankedDeep.length > 0 ? rankedDeep : this.getExecutiveModels().slice(0, 7)).map(m => {
-      const allowSearch = Boolean(useGoogleSearch && m.provider === 'gemini' && geminiSearchCount < 2);
+    const models = orderedPool.map(m => {
+      const allowSearch = Boolean(useGoogleSearch && m.provider === 'gemini' && geminiSearchCount < 3);
       if (allowSearch) geminiSearchCount++;
       return {
         provider: m.provider,
@@ -1872,22 +2245,49 @@ INSTRUCCIONES:
       };
     });
 
-    const wrapResult = (answer, meta) => (returnMeta ? { answer, ...meta } : answer);
+    const wrapResult = async (answer, meta) => {
+      await modelRegistryService.flushPendingWrites(1200);
+      return returnMeta ? { answer, ...meta } : answer;
+    };
+    const isToolUnsupportedErr = (msg = '') => {
+      const lower = String(msg || '').toLowerCase();
+      if (lower.includes('(429)') || lower.includes('quota') || lower.includes('resource_exhausted') || lower.includes('(503)') || lower.includes('abort')) {
+        return false;
+      }
+      return lower.includes('(400)') || lower.includes('google_search') || lower.includes('tool') || lower.includes('invalid_argument') || lower.includes('not supported');
+    };
+
+    const getWebSupplement = async () => {
+      if (fallbackWebCache !== null) return fallbackWebCache;
+      if (!useGoogleSearch || !webSearchQuery || getRemainingMs() < 8000) {
+        fallbackWebCache = { contextText: '', sources: [] };
+        return fallbackWebCache;
+      }
+      fallbackWebCache = await this._fetchQuickWebContext(webSearchQuery, 2600);
+      if (fallbackWebCache.contextText) {
+        groqOrSmallPrompt = `${groqOrSmallPrompt}${fallbackWebCache.contextText}`;
+      }
+      return fallbackWebCache;
+    };
 
     for (const item of models) {
+      const remainingMs = getRemainingMs();
+      if (remainingMs < 3500) break;
+
       const { provider, model, name, allowSearch } = item;
       const callStart = Date.now();
       try {
         if (provider === 'gemini' && config.GEMINI_API_KEY) {
+          const geminiTimeout = Math.min(24000, Math.max(6000, remainingMs - 1500));
           try {
             const res = await this.callGeminiText(prompt, '', model, {
               useGoogleSearch: Boolean(allowSearch),
-              timeoutMs: 22000,
+              timeoutMs: geminiTimeout,
               returnMeta: true
             });
             if (res?.text) {
               modelRegistryService.recordSuccess(provider, model, Date.now() - callStart);
-              return wrapResult(res.text, {
+              return await wrapResult(res.text, {
                 model,
                 provider: 'gemini',
                 grounded: Boolean(res.grounded),
@@ -1895,17 +2295,18 @@ INSTRUCCIONES:
               });
             }
           } catch (gErr) {
-            // Si falló por usar la herramienta google_search en este modelo, reintentar sin search antes de degradar
-            if (allowSearch) {
+            // Reintentar sin google_search SOLO si el error es incompatibilidad de la herramienta (NO en 429/cuota/timeout)
+            const remAfter = getRemainingMs();
+            if (allowSearch && isToolUnsupportedErr(gErr.message) && remAfter >= 6000) {
               console.warn(`[LongContext AI] Reintentando ${name} sin google_search:`, gErr.message);
               const resPlain = await this.callGeminiText(prompt, '', model, {
                 useGoogleSearch: false,
-                timeoutMs: 18000,
+                timeoutMs: Math.min(18000, remAfter - 1000),
                 returnMeta: true
               });
               if (resPlain?.text) {
                 modelRegistryService.recordSuccess(provider, model, Date.now() - callStart);
-                return wrapResult(resPlain.text, {
+                return await wrapResult(resPlain.text, {
                   model,
                   provider: 'gemini',
                   grounded: false,
@@ -1917,22 +2318,58 @@ INSTRUCCIONES:
             }
           }
         } else if (provider === 'groq' && config.GROQ_API_KEY) {
-          const ans = await this.callGroq(groqOrSmallPrompt, 'Eres un asistente ejecutivo y técnico experto. Nunca inventes citas falsas de la reunión.', model);
+          const web = await getWebSupplement();
+          const groqTimeout = Math.min(16000, Math.max(5000, getRemainingMs() - 1000));
+          const ans = await this.callGroq(
+            groqOrSmallPrompt,
+            'Eres un asistente ejecutivo y técnico de primer nivel mundial. Analiza las transcripciones con máximo rigor y nunca inventes citas falsas.',
+            model,
+            groqTimeout
+          );
           if (ans) {
             modelRegistryService.recordSuccess(provider, model, Date.now() - callStart);
-            return wrapResult(ans, { model, provider: 'groq', grounded: false, sources: [] });
+            return await wrapResult(ans, {
+              model,
+              provider: 'groq',
+              grounded: web.sources.length > 0,
+              sources: web.sources
+            });
           }
         } else if (provider === 'cerebras' && config.CEREBRAS_API_KEY) {
-          const ans = await this.callCerebras(groqOrSmallPrompt, 'Eres un asistente ejecutivo y técnico experto. Nunca inventes citas falsas de la reunión.', model);
+          const web = await getWebSupplement();
+          const cerTimeout = Math.min(14000, Math.max(5000, getRemainingMs() - 1000));
+          const ans = await this.callCerebras(
+            groqOrSmallPrompt,
+            'Eres un asistente ejecutivo y técnico de primer nivel mundial. Analiza las transcripciones con máximo rigor y nunca inventes citas falsas.',
+            model,
+            cerTimeout
+          );
           if (ans) {
             modelRegistryService.recordSuccess(provider, model, Date.now() - callStart);
-            return wrapResult(ans, { model, provider: 'cerebras', grounded: false, sources: [] });
+            return await wrapResult(ans, {
+              model,
+              provider: 'cerebras',
+              grounded: web.sources.length > 0,
+              sources: web.sources
+            });
           }
         } else if (provider === 'openrouter' && config.OPENROUTER_API_KEY) {
-          const ans = await this.callOpenRouter(groqOrSmallPrompt, 'Eres un asistente ejecutivo y técnico experto. Nunca inventes citas falsas de la reunión.', model);
+          const web = await getWebSupplement();
+          const orTimeout = Math.min(16000, Math.max(5000, getRemainingMs() - 1000));
+          const ans = await this.callOpenRouter(
+            groqOrSmallPrompt,
+            'Eres un asistente ejecutivo y técnico de primer nivel mundial. Analiza las transcripciones con máximo rigor y nunca inventes citas falsas.',
+            model,
+            orTimeout
+          );
           if (ans) {
             modelRegistryService.recordSuccess(provider, model, Date.now() - callStart);
-            return wrapResult(ans, { model, provider: 'openrouter', grounded: false, sources: [] });
+            return await wrapResult(ans, {
+              model,
+              provider: 'openrouter',
+              grounded: web.sources.length > 0,
+              sources: web.sources
+            });
           }
         }
       } catch (err) {
@@ -1942,9 +2379,9 @@ INSTRUCCIONES:
     }
 
     const fallbackText = fallbackSummary
-      ? `No fue posible consultar a los modelos remotos en este instante. Resumen acumulado disponible:\n\n${fallbackSummary}`
+      ? fallbackSummary
       : 'No fue posible consultar a los modelos remotos en este instante. Verifica tu conexión e intenta de nuevo.';
-    return wrapResult(fallbackText, { model: 'fallback', provider: 'local', grounded: false, sources: [] });
+    return await wrapResult(fallbackText, { model: 'fallback', provider: 'local', grounded: false, sources: [] });
   }
 
   async askMeeting(question, meeting, history = []) {
@@ -1975,7 +2412,7 @@ INSTRUCCIONES:
       fullPrompt,
       `He revisado el registro de "${title}". Sobre tu consulta: ${summary}`,
       compactPrompt,
-      { useGoogleSearch: true, returnMeta: true }
+      { useGoogleSearch: true, preferWebSearch: true, webSearchQuery: question, returnMeta: true, timeBudgetMs: 42000 }
     );
   }
 
@@ -2188,17 +2625,17 @@ Devuelve ÚNICAMENTE un objeto JSON válido (sin markdown) con esta estructura e
     };
   }
 
-  async callGroq(prompt, systemPrompt = '', model = null) {
+  async callGroq(prompt, systemPrompt = '', model = null, timeoutMs = 14000) {
     const key = config.GROQ_API_KEY;
     if (!key) throw new Error('GROQ_API_KEY no configurada');
 
-    const targetModel = model || config.GROQ_CHAT_MODEL || 'llama-3.3-70b-versatile';
+    const targetModel = model || config.GROQ_CHAT_MODEL || 'openai/gpt-oss-120b';
     const messages = [];
     if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
     messages.push({ role: 'user', content: prompt });
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 9500);
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
       const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
@@ -2350,17 +2787,17 @@ Devuelve ÚNICAMENTE un objeto JSON válido (sin markdown) con esta estructura e
     }
   }
 
-  async callOpenRouter(prompt, systemPrompt = '', model = null) {
+  async callOpenRouter(prompt, systemPrompt = '', model = null, timeoutMs = 15000) {
     const key = config.OPENROUTER_API_KEY;
     if (!key) throw new Error('OPENROUTER_API_KEY no configurada');
 
-    const targetModel = model || config.OPENROUTER_MODEL || 'deepseek/deepseek-chat';
+    const targetModel = model || config.OPENROUTER_MODEL || 'openrouter/free';
     const messages = [];
     if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
     messages.push({ role: 'user', content: prompt });
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 9500);
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
       const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {

@@ -303,7 +303,7 @@ router.delete('/meetings/:id', async (req, res) => {
 // Analizar fragmento de reunion en tiempo real (Live Meeting AI Copilot)
 router.post('/meetings/live-analyze', upload.single('audio'), async (req, res) => {
   try {
-    const { title, transcript, newTranscriptChunk, userNotes, previousContext, audioBase64, audioMimeType } = req.body;
+    const { title, transcript, newTranscriptChunk, userNotes, previousContext, audioBase64, audioMimeType, language } = req.body;
     let prev = null;
     if (previousContext) {
       try { prev = typeof previousContext === 'string' ? JSON.parse(previousContext) : previousContext; } catch (_) {}
@@ -331,7 +331,8 @@ router.post('/meetings/live-analyze', upload.single('audio'), async (req, res) =
       audioBuffer,
       mimeType,
       userNotes: userNotes || "",
-      previousContext: prev
+      previousContext: prev,
+      language: language || 'auto'
     });
 
     res.json(liveAnalysis);
@@ -609,7 +610,8 @@ router.post('/meetings/process-audio', upload.single('audio'), async (req, res) 
     const result = await aiService.processMeeting({
       audioBuffer,
       mimeType,
-      meetingTitle
+      meetingTitle,
+      language: req.body?.language || 'auto'
     });
 
     // Si no había título explícito o el resultado no trajo uno, generamos uno ejecutivo a partir del contexto
@@ -780,7 +782,7 @@ router.post('/notion/test', async (req, res) => {
 // Consulta al Segundo Cerebro (Cross-meeting & Notebook Chat)
 router.post('/second-brain/ask', async (req, res) => {
   try {
-    const { question } = req.body;
+    const { question, history } = req.body;
     if (!question || !question.trim()) {
       return res.status(400).json({ error: 'Pregunta requerida' });
     }
@@ -793,12 +795,24 @@ router.post('/second-brain/ask', async (req, res) => {
       console.warn('[SecondBrain] Error cargando notas para contexto:', e.message);
     }
 
-    const answer = await aiService.askSecondBrain(question, allMeetings, allNotes);
+    const result = await aiService.askSecondBrain(question, allMeetings, allNotes, {
+      history: Array.isArray(history) ? history : [],
+      returnMeta: true,
+      persona: 'second_brain',
+      timeBudgetMs: 44000
+    });
+    const answer = typeof result === 'string' ? result : result?.answer;
 
     res.json({
       question,
       answer,
+      model: result?.model || null,
+      provider: result?.provider || null,
+      grounded: Boolean(result?.grounded),
+      sources: Array.isArray(result?.sources) ? result.sources : [],
       totalMeetingsAnalyzed: allMeetings.length,
+      transcriptsAnalyzed: result?.transcriptsAnalyzed || 0,
+      transcriptCharsAnalyzed: result?.transcriptCharsAnalyzed || 0,
       totalNotesAnalyzed: allNotes.length
     });
   } catch (err) {
@@ -1594,11 +1608,14 @@ router.delete('/tasks/:id', async (req, res) => {
 // ==========================================
 router.post('/assistant/command', async (req, res) => {
   try {
-    const { command } = req.body;
+    const { command, history } = req.body;
     if (!command || !command.trim()) {
       return res.status(400).json({ error: 'Instrucción requerida' });
     }
-    const result = await assistantService.processCommand(command);
+    const result = await assistantService.processCommand(command, {
+      history: Array.isArray(history) ? history : [],
+      startedAt: Date.now()
+    });
     res.json(result);
   } catch (err) {
     console.error('[Assistant Command Error]:', err);

@@ -2,8 +2,9 @@ import React, { useState, useRef, useEffect } from 'react';
 import {
   Sparkles, Mic, MicOff, Send, Loader2, CheckCircle2,
   Calendar, Wallet, CheckSquare, Brain, Radio, X, ArrowUpRight,
-  ChevronDown
+  ChevronDown, Globe, ExternalLink
 } from 'lucide-react';
+import MarkdownText from './MarkdownText';
 
 const API = import.meta.env.VITE_API_URL || '';
 
@@ -299,8 +300,40 @@ export default function ExecutiveCommandBar({
               </button>
             </div>
 
-            <div className="flex-1 overflow-y-auto pr-1 text-sm text-slate-200 leading-relaxed whitespace-pre-line space-y-3">
-              {resultModal.message}
+            <div className="flex-1 overflow-y-auto pr-1 text-sm text-slate-200 leading-relaxed space-y-3">
+              <MarkdownText text={resultModal.message} />
+              {(resultModal.data?.model || resultModal.data?.grounded || resultModal.data?.transcriptsAnalyzed > 0 || (resultModal.data?.sources && resultModal.data.sources.length > 0)) && (
+                <div className="pt-2.5 border-t border-slate-800 flex flex-wrap items-center gap-1.5 text-[10px] text-slate-400">
+                  {resultModal.data?.transcriptsAnalyzed > 0 && (
+                    <span className="px-2 py-0.5 rounded-full bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 font-semibold">
+                      {resultModal.data.transcriptsAnalyzed} transcripciones
+                    </span>
+                  )}
+                  {resultModal.data?.model && (
+                    <span className="px-2 py-0.5 rounded-full bg-slate-950 border border-slate-700/70 text-slate-300 font-mono">
+                      {resultModal.data.model}
+                    </span>
+                  )}
+                  {resultModal.data?.grounded && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-semibold">
+                      <Globe className="w-2.5 h-2.5" /> Verificado en Web
+                    </span>
+                  )}
+                  {Array.isArray(resultModal.data?.sources) && resultModal.data.sources.slice(0, 3).map((src, sIdx) => (
+                    <a
+                      key={sIdx}
+                      href={src.uri}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-500/10 border border-indigo-500/25 text-indigo-300 hover:text-indigo-200 truncate max-w-[180px]"
+                      title={src.title}
+                    >
+                      <ExternalLink className="w-2.5 h-2.5 shrink-0" />
+                      <span className="truncate">{src.title}</span>
+                    </a>
+                  ))}
+                </div>
+              )}
             </div>
 
             <div className="flex items-center justify-end pt-3 border-t border-slate-800 shrink-0 gap-2">

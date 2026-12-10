@@ -261,7 +261,26 @@ class ModelRegistryService {
     this.lastLoadedAt = 0;
     this.lastSyncedAt = 0;
     this.storageMode = 'memory'; // 'table' | 'app_settings' | 'memory'
+    this._pendingWrites = new Set();
     this.seedDefaults();
+  }
+
+  _trackWrite(promise) {
+    if (!promise || typeof promise.then !== 'function') return;
+    this._pendingWrites.add(promise);
+    const cleanup = () => this._pendingWrites.delete(promise);
+    promise.then(cleanup, cleanup);
+  }
+
+  async flushPendingWrites(timeoutMs = 1500) {
+    if (this._pendingWrites.size === 0) return;
+    const pending = Array.from(this._pendingWrites);
+    try {
+      await Promise.race([
+        Promise.allSettled(pending),
+        new Promise(resolve => setTimeout(resolve, timeoutMs))
+      ]);
+    } catch (_) {}
   }
 
   seedDefaults() {
@@ -294,7 +313,11 @@ class ModelRegistryService {
       msg.includes('invalid model') ||
       msg.includes('unsupported model') ||
       msg.includes('payment required') ||
-      msg.includes('requires billing')
+      msg.includes('requires billing') ||
+      msg.includes('insufficient credits') ||
+      msg.includes('more credits') ||
+      msg.includes('spend limit') ||
+      msg.includes('key limit exceeded')
     );
   }
 
@@ -518,7 +541,7 @@ class ModelRegistryService {
 
     // Solo escribir en BD si estaba degradado para no hacer I/O en cada tick sano
     if (wasDegraded) {
-      this.persistModel(updated).catch(() => {});
+      this._trackWrite(this.persistModel(updated).catch(() => {}));
     }
   }
 
@@ -574,7 +597,7 @@ class ModelRegistryService {
 
     this.modelsMap.set(id, updated);
     console.warn(`[CircuitBreaker] ${id} -> ${nextStatus}${cooldownMs ? ` (${Math.round(cooldownMs / 1000)}s)` : ''} | ${updated.last_error.slice(0, 100)}`);
-    this.persistModel(updated).catch(() => {});
+    this._trackWrite(this.persistModel(updated).catch(() => {}));
   }
 
   /**
@@ -761,15 +784,15 @@ class ModelRegistryService {
       if (/embedding|imagen|veo|tts|aqa|robotics|computer-use|image-gen|audio-dialog|live|native-audio|1\.0|1\.5|2\.0-flash-exp|learnlm/i.test(lower)) {
         continue;
       }
-      // En free tier de Google AI Studio, priorizar Flash, Flash-Lite, Hydrogen y Gemma 4
-      const isFreeCandidate = /flash|hydrogen|gemma-4/i.test(lower);
+      // En free tier de Google AI Studio, priorizar Flash, Flash-Lite, Hydrogen, Neon y Gemma 4
+      const isFreeCandidate = /(?:gemini-(?:2\.5|3|4)|hydrogen|neon|flash|gemma-4)/i.test(lower);
       if (!isFreeCandidate) continue;
 
       const isGemma = lower.includes('gemma');
       const ctx = Number(item.inputTokenLimit) || 131072;
       let baseScore = 82;
-      if (lower.includes('4-hydrogen') || lower.includes('4.0-flash')) baseScore = 96;
-      else if (lower.includes('3.8-flash') || lower.includes('3.6-flash')) baseScore = 92;
+      if (lower.includes('4-hydrogen') || lower.includes('4-neon') || lower.includes('4.0-flash')) baseScore = 96;
+      else if (lower.includes('3.8-flash') || lower.includes('3.6-flash') || lower.includes('2.5-flash')) baseScore = 92;
       else if (lower.includes('3.5-flash') || lower.includes('3-flash')) baseScore = 88;
       else if (lower.includes('flash-lite')) baseScore = 85;
       else if (isGemma) baseScore = 82;
@@ -814,7 +837,7 @@ class ModelRegistryService {
       if (/embed|guard|vision-only|image|audio-only/i.test(item.id)) continue;
 
       let baseScore = 74;
-      if (item.id === 'openrouter/free') baseScore = 80;
+      if (item.id === 'openrouter/free') baseScore = 84;
       else if (/deepseek|qwen|llama-3\.3|llama-4|nemotron|gpt-oss|gemini|claude|mistral-large/i.test(item.id)) baseScore = 81;
 
       candidates.push({

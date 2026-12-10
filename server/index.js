@@ -92,7 +92,7 @@ if (require.main === module) {
     console.log('=========================================');
     console.log('🚀 ProActur AI Server ejecutándose en:');
     console.log(`📡 http://localhost:${PORT}`);
-    console.log('🧠 Modelo IA activo:', config.GEMINI_MODEL || 'gemini-3.6-flash');
+    console.log('🧠 Modelo IA activo:', config.GEMINI_MODEL || 'gemini-4-hydrogen');
     console.log('⚡ Persistencia:', config.SUPABASE_URL ? 'Supabase + Local Cache' : 'Local (meetings.json)');
     console.log('=========================================');
   });

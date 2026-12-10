@@ -201,6 +201,10 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
   const [liveChatLoading, setLiveChatLoading] = useState(false);
   const [liveSummary, setLiveSummary] = useState('');
   const [isAnalyzingLive, setIsAnalyzingLive] = useState(false);
+  const [audioLanguage, setAudioLanguage] = useState(() => {
+    try { return localStorage.getItem('proactur_audio_lang') || 'auto'; } catch (_) { return 'auto'; }
+  });
+  const audioLangRef = useRef(audioLanguage);
 
   const mediaRecorderRef = useRef(null);
   const audioChunksRef = useRef([]);
@@ -720,8 +724,11 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
     }
   };
 
-  // Reconocimiento de voz continuo y autorenovable (evita límite 5 min de Chromium)
+  // Reconocimiento de voz continuo y autorenovable (solo en idioma explícito 'es' o 'en'; en 'auto' manda Whisper multilingüe)
   const initSpeechRecognition = () => {
+    if (audioLangRef.current === 'auto') {
+      return null;
+    }
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SpeechRecognition) {
       console.warn('[ProActur] SpeechRecognition no disponible en este navegador/WebView. Se usará Whisper del servidor.');
@@ -729,12 +736,12 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
     }
 
     const startRecognitionInstance = () => {
-      if (!isRecordingRef.current) return null;
+      if (!isRecordingRef.current || audioLangRef.current === 'auto') return null;
       try {
         const recognition = new SpeechRecognition();
         recognition.continuous = true;
         recognition.interimResults = true;
-        recognition.lang = 'es-ES';
+        recognition.lang = audioLangRef.current === 'en' ? 'en-US' : 'es-CR';
 
         recognition.onresult = (event) => {
           let interim = '';
@@ -751,12 +758,10 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
 
           if (finalChunk.trim()) {
             const cleanChunk = finalChunk.trim();
+            // Guardar como respaldo sin escribir prematuramente sobre fullTranscriptRef antes de que Whisper confirme
             speechDeltaRef.current = (speechDeltaRef.current + ' ' + cleanChunk).trim();
-            const updatedFull = appendTranscriptSafely(fullTranscriptRef.current, cleanChunk);
-            fullTranscriptRef.current = updatedFull;
-            setLiveTranscript(updatedFull);
           }
-          setLiveInterim(interim.trim());
+          setLiveInterim(`${speechDeltaRef.current ? speechDeltaRef.current + ' ' : ''}${interim.trim()}`.trim());
         };
 
         recognition.onerror = (e) => {
@@ -789,6 +794,25 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
     };
 
     return startRecognitionInstance();
+  };
+
+  const updateAudioLanguage = (nextLang) => {
+    const normalizedLang = nextLang === 'es' || nextLang === 'en' ? nextLang : 'auto';
+    setAudioLanguage(normalizedLang);
+    audioLangRef.current = normalizedLang;
+    try { localStorage.setItem('proactur_audio_lang', normalizedLang); } catch (_) {}
+    if (isRecordingRef.current) {
+      const prevRec = recognitionRef.current;
+      recognitionRef.current = null;
+      if (prevRec) {
+        prevRec.onend = null;
+        prevRec.onerror = null;
+        try { prevRec.stop(); } catch (_) {}
+      }
+      if (normalizedLang !== 'auto') {
+        recognitionRef.current = initSpeechRecognition();
+      }
+    }
   };
 
   // Persistir snapshot local y checkpoint en Supabase cada ~30s sin detener la sesión
@@ -871,7 +895,16 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
     }
 
     if (!navigator.onLine) {
-      // Re-encolar PCM si estamos offline y guardar snapshot local
+      // Si estamos offline, consolidar el delta de voz local y re-encolar PCM
+      const offlineTranscript = speechDelta
+        ? appendTranscriptSafely(currentFullTranscript, speechDelta)
+        : currentFullTranscript;
+      if (speechDelta) {
+        speechDeltaRef.current = '';
+        fullTranscriptRef.current = offlineTranscript;
+        setLiveTranscript(offlineTranscript);
+        setLiveInterim('');
+      }
       if (hasPcmAudio) {
         pcmBufferRef.current = [...drainedChunks, ...pcmBufferRef.current];
         pcmSampleCountRef.current += drainedSamples;
@@ -884,7 +917,7 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
         keyDecisions: current.decisions,
         actionItems: current.actionItems,
         proactiveAdvice: current.advice,
-        transcript: currentFullTranscript,
+        transcript: offlineTranscript,
         userNotes: userNotesText,
         createdAt: sessionCreatedAtRef.current
       });
@@ -916,6 +949,7 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
         transcript: currentFullTranscript.slice(-6000),
         newTranscriptChunk: speechDelta,
         userNotes: userNotesText,
+        language: audioLangRef.current || 'auto',
         previousContext: {
           title: current.title,
           summary: current.summary,
@@ -994,6 +1028,7 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
       let updatedTranscript = fullTranscriptRef.current;
       if (data.lastChunkTranscript && data.lastChunkTranscript.trim()) {
         updatedTranscript = appendTranscriptSafely(updatedTranscript, data.lastChunkTranscript);
+        if (!speechDeltaRef.current) setLiveInterim('');
       } else if (data.transcript && data.transcript.length > updatedTranscript.length) {
         updatedTranscript = data.transcript;
       }
@@ -1806,6 +1841,7 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
 
     const formData = new FormData();
     formData.append('audio', fileOrBlob, filename);
+    formData.append('language', audioLangRef.current || 'auto');
     if (meetingTitle.trim()) {
       formData.append('title', meetingTitle.trim());
     }
@@ -1834,7 +1870,8 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
           body: JSON.stringify({
             audioBase64: btoa(binary),
             audioMimeType: fileOrBlob.type || 'audio/webm',
-            title: meetingTitle.trim() || undefined
+            title: meetingTitle.trim() || undefined,
+            language: audioLangRef.current || 'auto'
           })
         });
       }
@@ -2027,6 +2064,32 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
             placeholder="Ej. Seminario o reunión (opcional, la IA lo titula)"
             className="w-full bg-slate-800/80 border border-slate-700/80 rounded-xl px-3.5 py-2.5 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-all"
           />
+          <div className="flex flex-wrap items-center justify-between gap-2 mt-2.5 pt-2 border-t border-slate-800/70">
+            <span className="text-[11px] text-slate-400 flex items-center gap-1.5 font-medium">
+              <Globe className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+              <span>Idioma del audio (minuta siempre en Español):</span>
+            </span>
+            <div className="inline-flex items-center bg-slate-950 p-0.5 rounded-xl border border-slate-800 gap-0.5">
+              {[
+                { id: 'auto', label: '🌐 Auto (Multi)' },
+                { id: 'es', label: '🇨🇷 Español' },
+                { id: 'en', label: '🇺🇸 English' }
+              ].map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => updateAudioLanguage(opt.id)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all ${
+                    audioLanguage === opt.id
+                      ? 'bg-indigo-600 text-white shadow-sm'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
         </div>
       )}
 
@@ -2177,6 +2240,33 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
                       </select>
                     </div>
                   )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/70">
+                    <span className="text-[11px] text-slate-400 font-semibold flex items-center gap-1.5">
+                      <Globe className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                      <span>Idioma audio (minuta en ES):</span>
+                    </span>
+                    <div className="inline-flex items-center bg-slate-950 p-0.5 rounded-lg border border-slate-800 gap-0.5">
+                      {[
+                        { id: 'auto', label: '🌐 Auto' },
+                        { id: 'es', label: '🇨🇷 ES' },
+                        { id: 'en', label: '🇺🇸 EN' }
+                      ].map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => updateAudioLanguage(opt.id)}
+                          className={`px-2 py-0.5 rounded-md text-[10px] font-bold transition-all ${
+                            audioLanguage === opt.id
+                              ? 'bg-indigo-600 text-white shadow-sm'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
 
                   {audioCtxSuspended && (
                     <button

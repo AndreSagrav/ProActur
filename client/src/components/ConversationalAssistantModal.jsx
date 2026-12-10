@@ -5,6 +5,7 @@ import {
   ArrowUpRight, ShieldCheck, Clock, ExternalLink, Loader2, Globe, Eye, RefreshCw,
   Maximize2, Minimize2, MessageSquare, CheckCircle2, Link2, Zap
 } from 'lucide-react';
+import MarkdownText from './MarkdownText';
 
 const API = import.meta.env.VITE_API_URL || '';
 
@@ -952,7 +953,41 @@ export default function ConversationalAssistantModal({
                     ? 'bg-gradient-to-r from-indigo-600 to-indigo-700 text-white font-medium rounded-tr-none'
                     : 'bg-slate-950/80 border border-slate-800/90 text-slate-100 rounded-tl-none space-y-2'
                 }`}>
-                  <p>{m.text}</p>
+                  {isUser ? <p className="whitespace-pre-line">{m.text}</p> : <MarkdownText text={m.text} />}
+
+                  {/* Metadatos de modelo, transcripciones analizadas y verificación web */}
+                  {!isUser && (m.data?.model || m.data?.grounded || m.data?.transcriptsAnalyzed > 0 || (m.data?.sources && m.data.sources.length > 0)) && (
+                    <div className="pt-2 mt-1 border-t border-white/[0.06] flex flex-wrap items-center gap-1.5 text-[10px] text-slate-400">
+                      {m.data?.transcriptsAnalyzed > 0 && (
+                        <span className="px-2 py-0.5 rounded-full bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 font-semibold">
+                          {m.data.transcriptsAnalyzed} transcripciones
+                        </span>
+                      )}
+                      {m.data?.model && (
+                        <span className="px-2 py-0.5 rounded-full bg-slate-900 border border-slate-700/70 text-slate-300 font-mono">
+                          {m.data.model}
+                        </span>
+                      )}
+                      {m.data?.grounded && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-semibold">
+                          <Globe className="w-2.5 h-2.5" /> Verificado en Web
+                        </span>
+                      )}
+                      {Array.isArray(m.data?.sources) && m.data.sources.slice(0, 3).map((src, sIdx) => (
+                        <a
+                          key={sIdx}
+                          href={src.uri}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-500/10 border border-indigo-500/25 text-indigo-300 hover:text-indigo-200 truncate max-w-[170px]"
+                          title={src.title}
+                        >
+                          <ExternalLink className="w-2.5 h-2.5 shrink-0" />
+                          <span className="truncate">{src.title}</span>
+                        </a>
+                      ))}
+                    </div>
+                  )}
 
                   {/* Tarjeta embebida de acción ejecutada */}
                   {!isUser && m.action && m.action !== 'GREETING' && m.action !== 'CONVERSATION' && (
@@ -963,8 +998,9 @@ export default function ConversationalAssistantModal({
                         {m.action === 'CREATE_TASK' && <CheckSquare className="w-3.5 h-3.5 text-indigo-400" />}
                         {m.action === 'EDUS_MONITORING' && <ShieldCheck className="w-3.5 h-3.5 text-sky-400" />}
                         {m.action === 'SEARCH_PROMOS' && <Sparkles className="w-3.5 h-3.5 text-rose-400" />}
+                        {m.action === 'ANSWER' && <Brain className="w-3.5 h-3.5 text-indigo-400" />}
                         <span className="font-semibold uppercase tracking-wider text-[10px] text-slate-300">
-                          {m.action.replace('_', ' ')}
+                          {m.action === 'ANSWER' ? 'Análisis Ejecutivo' : m.action.replace('_', ' ')}
                         </span>
                       </div>
 

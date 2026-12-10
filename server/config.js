@@ -15,14 +15,15 @@ module.exports = {
   SUPABASE_SERVICE_ROLE_KEY: process.env.SUPABASE_SERVICE_ROLE_KEY || '',
 
   GEMINI_API_KEY: process.env.GEMINI_API_KEY || '',
-  GEMINI_MODEL: process.env.GEMINI_MODEL || 'gemini-3.6-flash',
+  GEMINI_MODEL: process.env.GEMINI_MODEL || 'gemini-4-hydrogen',
 
   OPENROUTER_API_KEY: process.env.OPENROUTER_API_KEY || '',
-  OPENROUTER_MODEL: process.env.OPENROUTER_MODEL || 'deepseek/deepseek-chat',
+  OPENROUTER_MODEL: process.env.OPENROUTER_MODEL || 'openrouter/free',
 
   GROQ_API_KEY: process.env.GROQ_API_KEY || '',
   GROQ_CHAT_MODEL: process.env.GROQ_CHAT_MODEL || 'openai/gpt-oss-120b',
   GROQ_WHISPER_MODEL: process.env.GROQ_WHISPER_MODEL || 'whisper-large-v3-turbo',
+  WHISPER_LANGUAGE: process.env.WHISPER_LANGUAGE || 'auto',
 
   CEREBRAS_API_KEY: process.env.CEREBRAS_API_KEY || '',
   CEREBRAS_MODEL: process.env.CEREBRAS_MODEL || 'llama-3.3-70b',

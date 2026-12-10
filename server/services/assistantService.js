@@ -7,8 +7,67 @@ const aiService = require('./aiService');
 const edusService = require('./edusService');
 const dobyBrowserService = require('./dobyBrowserService');
 const financeCategorizer = require('./financeCategorizer');
+const modelRegistryService = require('./modelRegistryService');
+
+// Presupuesto total por solicitud (Vercel maxDuration = 60s; dejamos margen de red/serialización)
+const REQUEST_BUDGET_MS = 52000;
+
+const MEETING_QUERY_REGEX = /reuni[oó]n|reuniones|transcrip|grabaci[oó]n|grabaciones|sesi[oó]n|capacitaci[oó]n|seminario|clase|jornada|minuta|acuerd|compromis|dijo|dijeron|explic|instructor|curso|webinar|onu|olt|gpon|iptv|sip|hikcentral/i;
 
 class AssistantService {
+  /**
+   * Llama a la flota dinámica de modelos (ModelRegistry + Circuit Breaker) para un rol dado,
+   * respetando un presupuesto total de tiempo. Nunca usa nombres de modelo fijos que puedan caducar.
+   * @returns {Promise<{ text: string, provider: string, model: string } | null>}
+   */
+  async callFleet(role, prompt, systemPrompt, { budgetMs = 9000, perCallMs = 6000, validate = null, maxModels = 6 } = {}) {
+    const startedAt = Date.now();
+    let pool = [];
+    try {
+      pool = await modelRegistryService.getModelsForRole(role, { maxCount: maxModels });
+    } catch (_) {}
+    if (!pool || pool.length === 0) {
+      pool = aiService.getExecutiveModels().slice(0, maxModels);
+    }
+
+    for (const m of pool) {
+      const remaining = budgetMs - (Date.now() - startedAt);
+      if (remaining < 1500) break;
+      const timeout = Math.max(1500, Math.min(perCallMs, remaining - 300));
+      const callStart = Date.now();
+      try {
+        let text = null;
+        if (m.provider === 'groq') {
+          text = await aiService.callGroq(prompt, systemPrompt, m.model, timeout);
+        } else if (m.provider === 'gemini') {
+          text = await aiService.callGeminiText(prompt, systemPrompt, m.model, { timeoutMs: timeout });
+        } else if (m.provider === 'openrouter') {
+          text = await aiService.callOpenRouter(prompt, systemPrompt, m.model, timeout);
+        } else if (m.provider === 'cerebras') {
+          text = await aiService.callCerebras(prompt, systemPrompt, m.model, timeout);
+        }
+        if (text && (!validate || validate(text))) {
+          modelRegistryService.recordSuccess(m.provider, m.model, Date.now() - callStart);
+          return { text, provider: m.provider, model: m.model };
+        }
+      } catch (err) {
+        modelRegistryService.recordFailure(m.provider, m.model, err.message);
+      }
+    }
+    return null;
+  }
+
+  safeParseJson(raw) {
+    if (!raw) return null;
+    const cleaned = String(raw).replace(/```json/gi, '').replace(/```/g, '').trim();
+    try { return JSON.parse(cleaned); } catch (_) {}
+    const first = cleaned.indexOf('{');
+    const last = cleaned.lastIndexOf('}');
+    if (first !== -1 && last > first) {
+      try { return JSON.parse(cleaned.slice(first, last + 1).replace(/,\s*([}\]])/g, '$1')); } catch (_) {}
+    }
+    return null;
+  }
   /**
    * Procesa un comando de voz o texto ejecutivo y ejecuta la acción correspondiente.
    * @param {string} command - Instrucción en lenguaje natural
@@ -49,7 +108,7 @@ class AssistantService {
     }
 
     // 3. Fallback heurístico determinístico (en caso de degradación de red o cuota)
-    return await this.fallbackExecute(cmd, lower);
+    return await this.fallbackExecute(cmd, lower, options);
   }
 
   async parseWithAI(cmd) {
@@ -121,40 +180,20 @@ Estructura JSON requerida según acción:
 
     const prompt = `Instrucción del usuario: "${cmd}"`;
 
-    let rawResponse = null;
-    // Flota completa de 11 Modelos Ejecutivos de Alta Capacidad y Respaldo:
-    // 1° Groq LPU (GPT-OSS 120B / Qwen 27B) -> 2° Google Gemini (3.6 / 3.5 / Lite) -> 3° OpenRouter -> 4° Motor Local Offline
-    const executiveFleet = [
-      { provider: 'groq', model: 'openai/gpt-oss-120b', name: 'Groq GPT-OSS 120B' },
-      { provider: 'groq', model: 'qwen/qwen3.8-27b', name: 'Groq Qwen 3.8 27B' },
-      { provider: 'groq', model: 'openai/gpt-oss-20b', name: 'Groq GPT-OSS 20B' },
-      { provider: 'gemini', model: 'gemini-3.6-flash', name: 'Gemini 3.6 Flash' },
-      { provider: 'gemini', model: 'gemini-3.5-flash', name: 'Gemini 3.5 Flash' },
-      { provider: 'gemini', model: 'gemini-3.5-flash-lite', name: 'Gemini 3.5 Flash Lite' },
-      { provider: 'gemini', model: 'gemini-3.1-flash-lite', name: 'Gemini 3.1 Flash Lite' },
-      { provider: 'gemini', model: 'gemini-flash-lite-latest', name: 'Gemini Flash Lite Latest' },
-      { provider: 'gemini', model: 'gemini-3-flash-preview', name: 'Gemini 3 Flash Preview' },
-      { provider: 'openrouter', model: 'nvidia/nemotron-3.5-super-vl:free', name: 'Nemotron 3.5 Super VL' },
-      { provider: 'openrouter', model: 'recursive/flint-v1.0:free', name: 'Flint v1.0 Free' }
-    ];
+    // Clasificación de intención con la flota dinámica ultrarrápida (live_fast) del ModelRegistry:
+    // salta automáticamente modelos caídos, sin cuota (429) o retirados (404), con presupuesto estricto.
+    const result = await this.callFleet('live_fast', prompt, systemPrompt, {
+      budgetMs: 9000,
+      perCallMs: 5000,
+      maxModels: 6,
+      validate: (text) => {
+        const p = this.safeParseJson(text);
+        return Boolean(p && p.action);
+      }
+    });
 
-    for (const p of executiveFleet) {
-      try {
-        if (p.provider === 'groq') {
-          rawResponse = await aiService.callGroq(prompt, systemPrompt, p.model);
-        } else if (p.provider === 'gemini') {
-          rawResponse = await aiService.callGeminiText(prompt, systemPrompt, p.model);
-        } else if (p.provider === 'openrouter') {
-          rawResponse = await aiService.callOpenRouter(prompt, systemPrompt, p.model);
-        }
-        if (rawResponse) break;
-      } catch (_) {}
-    }
-
-    if (!rawResponse) return null;
-
-    const cleaned = rawResponse.replace(/```json/g, '').replace(/```/g, '').trim();
-    return JSON.parse(cleaned);
+    if (!result) return null;
+    return this.safeParseJson(result.text);
   }
 
   async executeAction(parsed, originalCmd, options = {}) {
@@ -366,10 +405,12 @@ Estructura JSON requerida según acción:
     }
 
     // E) CONSULTA / SEGUNDO CEREBRO
-    return await this.answerQuestion(parsed.question || originalCmd);
+    return await this.answerQuestion(parsed.question || originalCmd, options);
   }
 
-  async fallbackExecute(cmd, lower) {
+  async fallbackExecute(cmd, lower, options = {}) {
+    // Las preguntas sobre reuniones/transcripciones NUNCA deben disparar registros financieros o bots por coincidencia de palabras
+    const looksLikeQuestion = /[¿?]/.test(cmd) || MEETING_QUERY_REGEX.test(lower);
     // 1. Detección de gasto / ingreso / SINPE con regex
     const isSinpe = lower.includes('sinpe') || lower.includes('transferí') || lower.includes('transferi') || lower.includes('transferencia');
     const isIncome = lower.includes('ingres') || lower.includes('cobr') || lower.includes('gan') || lower.includes('abono') || lower.includes('recibí') || lower.includes('recibi') || lower.includes('me transfirieron') || lower.includes('me pasaron') || lower.includes('me pagaron');
@@ -398,7 +439,7 @@ Estructura JSON requerida según acción:
       }
     }
 
-    if ((isExpense || isIncome) && detectedAmount && !isNaN(detectedAmount) && detectedAmount > 0) {
+    if ((isExpense || isIncome) && !looksLikeQuestion && detectedAmount && !isNaN(detectedAmount) && detectedAmount > 0) {
       const isUSD = lower.includes('dolar') || lower.includes('dólar') || lower.includes('usd') || lower.includes('$');
       const currency = isUSD ? 'USD' : 'CRC';
 
@@ -441,8 +482,8 @@ Estructura JSON requerida según acción:
     }
 
     // 2. Detección prioritaria de EDUS / CCSS / Odontología (antes de agenda genérica)
-    if (lower.includes('edus') || lower.includes('ccss') || lower.includes('ebais') || lower.includes('odont') || lower.includes('dient') || (lower.includes('cita') && (lower.includes('medic') || lower.includes('médic')))) {
-      const isDental = lower.includes('odont') || lower.includes('dient');
+    if (!looksLikeQuestion && (lower.includes('edus') || lower.includes('ccss') || lower.includes('ebais') || lower.includes('odont') || /\bdient/.test(lower) || (lower.includes('cita') && (lower.includes('medic') || lower.includes('médic'))))) {
+      const isDental = lower.includes('odont') || /\bdient/.test(lower);
       const specialty = isDental ? 'Odontología' : 'Medicina General';
       const isMorning = lower.includes('mañana') || !lower.includes('tarde');
       const isFriday = lower.includes('viernes') || true;
@@ -533,7 +574,7 @@ Estructura JSON requerida según acción:
     }
 
     // 6. Consulta general
-    return await this.answerQuestion(cmd);
+    return await this.answerQuestion(cmd, options);
   }
 
   resolveTargetAccount(accounts = [], requestedText = '', currency = 'CRC') {
@@ -607,9 +648,13 @@ Estructura JSON requerida según acción:
     }
   }
 
-  async answerQuestion(question) {
+  async answerQuestion(question, options = {}) {
+    const startedAt = Number(options.startedAt) || Date.now();
+    const history = Array.isArray(options.history) ? options.history : [];
+    const remainingBudget = () => Math.max(12000, REQUEST_BUDGET_MS - (Date.now() - startedAt));
     try {
-      const lower = question.toLowerCase();
+      const lower = String(question || '').toLowerCase();
+      const isMeetingQuery = MEETING_QUERY_REGEX.test(lower);
       const isFinQuery = lower.includes('saldo') || lower.includes('cuenta') || lower.includes('tarjeta') || 
         lower.includes('debo') || lower.includes('deuda') || lower.includes('cuánto tengo') || lower.includes('cuanto tengo') || 
         lower.includes('corte') || lower.includes('pago') || lower.includes('gasto') || lower.includes('dinero') || 
@@ -618,7 +663,7 @@ Estructura JSON requerida según acción:
         lower.includes('presupuesto') || lower.includes('ahorro') || lower.includes('ahorrar') || lower.includes('cdp') || 
         lower.includes('liquidez') || lower.includes('patrimonio') || lower.includes('finanzas');
 
-      if (isFinQuery) {
+      if (isFinQuery && !isMeetingQuery) {
         const finBrief = await this.getFinanceBrief();
         if (finBrief) {
           const sysPrompt = `Eres Dobby, el Asesor Financiero Ejecutivo y Director de Finanzas (CFO) de máxima confianza de César Andrés en Costa Rica.
@@ -631,14 +676,18 @@ REGLAS PARA TU ASESORÍA Y RESPUESTAS FINANCIERAS:
    - Principio #3: Inversiones en Costa Rica: Evaluar Fondos de Inversión a la vista (BP Safi o BAC San José) para liquidez inmediata, o CDPs (Certificados de Depósito a Plazo en colones del Banco Popular o BAC) para excedentes de capital.
    - Principio #4: Proteger ahorros programados intocables (Marchamo y Ahorro Navideño).
 3. Si pregunta por saldos o deudas, da las cifras exactas y claras. Sin rodeos innecesarios.`;
-          try {
-            const reply = await aiService.callGroq(`Pregunta de César: "${question}"\n\n${finBrief}`, sysPrompt, 'openai/gpt-oss-120b');
-            if (reply) return { action: 'ANSWER', message: reply, data: { source: 'finances' } };
-          } catch (_) {
-            try {
-              const reply = await aiService.callGeminiText(`Pregunta de César: "${question}"\n\n${finBrief}`, sysPrompt, 'gemini-3.6-flash');
-              if (reply) return { action: 'ANSWER', message: reply, data: { source: 'finances' } };
-            } catch (_) {}
+          const finResult = await this.callFleet(
+            'deep_analysis',
+            `Pregunta de César: "${question}"\n\n${finBrief}`,
+            sysPrompt,
+            { budgetMs: Math.min(22000, remainingBudget() - 2000), perCallMs: 12000, maxModels: 5 }
+          );
+          if (finResult?.text) {
+            return {
+              action: 'ANSWER',
+              message: finResult.text,
+              data: { source: 'finances', model: finResult.model, provider: finResult.provider }
+            };
           }
         }
       }
@@ -649,13 +698,27 @@ REGLAS PARA TU ASESORÍA Y RESPUESTAS FINANCIERAS:
         allNotes = await noteService.getAllNotes();
       } catch (_) {}
 
-      const answer = await aiService.askSecondBrain(question, allMeetings, allNotes);
+      const finBriefForBrain = isFinQuery ? await this.getFinanceBrief() : '';
+      const result = await aiService.askSecondBrain(question, allMeetings, allNotes, {
+        history,
+        returnMeta: true,
+        persona: 'dobby',
+        financeBrief: finBriefForBrain,
+        timeBudgetMs: remainingBudget() - 3000
+      });
+      const answer = typeof result === 'string' ? result : result?.answer;
       return {
         action: 'ANSWER',
         message: answer || 'Consulta procesada satisfactoriamente.',
         data: {
           meetingsAnalyzed: allMeetings.length,
-          notesAnalyzed: allNotes.length
+          notesAnalyzed: allNotes.length,
+          transcriptsAnalyzed: result?.transcriptsAnalyzed || 0,
+          transcriptCharsAnalyzed: result?.transcriptCharsAnalyzed || 0,
+          model: result?.model || null,
+          provider: result?.provider || null,
+          grounded: Boolean(result?.grounded),
+          sources: Array.isArray(result?.sources) ? result.sources : []
         }
       };
     } catch (err) {
@@ -680,13 +743,24 @@ REGLAS PARA TU ASESORÍA Y RESPUESTAS FINANCIERAS:
     }
 
     const lower = message.toLowerCase().trim();
+    const startedAt = Date.now();
 
-    // 1. Ejecutar análisis de acción en segundo plano
+    // 1. Ejecutar análisis de acción (si es pregunta, ya devuelve la respuesta profunda del Segundo Cerebro)
     let executedAction = null;
     try {
-      executedAction = await this.processCommand(message, { userCedula, userClave });
+      executedAction = await this.processCommand(message, { userCedula, userClave, history, startedAt });
     } catch (e) {
       console.warn('[ConversationalChat Action Warn]:', e.message);
+    }
+
+    // 1b. Consulta respondida con análisis de transcripciones: devolverla íntegra (antes se descartaba)
+    if (executedAction && executedAction.action === 'ANSWER' && executedAction.message) {
+      return {
+        reply: executedAction.message,
+        spokenReply: this.buildSpokenSummary(executedAction.message),
+        action: 'ANSWER',
+        data: executedAction.data
+      };
     }
 
     // 2. Si se ejecutó una acción concreta, generar respuesta humana y resolutiva
@@ -721,47 +795,34 @@ REGLAS PARA TU ASESORÍA Y RESPUESTAS FINANCIERAS:
       };
     }
 
-    // 3. Conversación abierta o consulta con Segundo Cerebro
+    // 3. Respaldo: consulta directa al Segundo Cerebro con transcripciones completas (persona Dobby)
     try {
       const allMeetings = await storageService.getAllMeetings();
       let allNotes = [];
       try { allNotes = await noteService.getAllNotes(); } catch (_) {}
       const finBrief = await this.getFinanceBrief();
 
-      const promptContext = `Historial reciente de la charla:\n` +
-        (history.slice(-4).map(h => `${h.role === 'user' ? 'César' : 'Asistente'}: ${h.text}`).join('\n') || 'Ninguno') +
-        `\n\nInstrucción / Pregunta actual de César: "${message}"\n` +
-        (finBrief ? `\n${finBrief}\n` : '') +
-        `Reuniones registradas en el sistema: ${allMeetings.length}\n` +
-        `Notas disponibles: ${allNotes.length}`;
-
-      const systemPrompt = `Eres Dobby, el copiloto ejecutivo y Asesor Financiero (CFO) de máxima confianza de César Andrés.
-Hablas SIEMPRE en primera persona ('inicié la búsqueda', 'registré el gasto', 'revisé la agenda'). TÚ ERES DOBBY, nunca te refieras a ti mismo en tercera persona ni digas que 'mandaste a Dobby' o 'pusiste a Dobby'.
-Hablas en español de Costa Rica/Latinoamérica con un tono completamente natural, humano, directo, educado y resolutivo.
-Tienes acceso completo en tiempo real a sus cuentas bancarias, deudas, reuniones, notas y tareas.
-Si César te consulta sobre finanzas, consejos de inversión o qué hacer con su dinero:
-- Responde con criterio de CFO: liquidar deudas caras primero (Wink Crédito al 32% anual en colones), proteger colchón de liquidez operativa y colocar excedentes en CDPs o fondos a la vista del Banco Popular o BAC.
-NUNCA hables como un robot ni des introducciones genéricas ni bloques de código.
-Responde de forma concisa y útil como un verdadero asesor y copiloto personal que habla cara a cara.`;
-
-      let aiReply = null;
-      try {
-        aiReply = await aiService.callGroq(promptContext, systemPrompt, 'openai/gpt-oss-120b');
-      } catch (_) {
-        try {
-          aiReply = await aiService.callGeminiText(promptContext, systemPrompt, 'gemini-3.6-flash');
-        } catch (_) {
-          try {
-            aiReply = await aiService.callOpenRouter(promptContext, systemPrompt, 'deepseek/deepseek-chat');
-          } catch (_) {}
-        }
-      }
+      const result = await aiService.askSecondBrain(message, allMeetings, allNotes, {
+        history,
+        returnMeta: true,
+        persona: 'dobby',
+        financeBrief: finBrief,
+        timeBudgetMs: Math.max(12000, REQUEST_BUDGET_MS - (Date.now() - startedAt) - 3000)
+      });
+      const aiReply = typeof result === 'string' ? result : result?.answer;
 
       const finalReply = aiReply || (executedAction?.message) || 'Entendido César, estoy a tu orden para agendar eventos, registrar finanzas, notas o monitorear gestiones.';
       return {
         reply: finalReply,
-        spokenReply: finalReply,
-        action: 'CONVERSATION'
+        spokenReply: this.buildSpokenSummary(finalReply),
+        action: 'CONVERSATION',
+        data: result && typeof result === 'object' ? {
+          model: result.model || null,
+          provider: result.provider || null,
+          grounded: Boolean(result.grounded),
+          sources: Array.isArray(result.sources) ? result.sources : [],
+          transcriptsAnalyzed: result.transcriptsAnalyzed || 0
+        } : undefined
       };
     } catch (err) {
       return {
@@ -770,6 +831,22 @@ Responde de forma concisa y útil como un verdadero asesor y copiloto personal q
         action: 'ERROR'
       };
     }
+  }
+  /**
+   * Versión hablada breve de respuestas extensas: la voz lee lo esencial y el detalle completo queda en pantalla.
+   */
+  buildSpokenSummary(text = '') {
+    const plain = String(text || '')
+      .replace(/```[\s\S]*?```/g, ' ')
+      .replace(/https?:\/\/\S+/g, '')
+      .replace(/[#*_`>|]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (plain.length <= 650) return plain;
+    const cut = plain.slice(0, 650);
+    const lastStop = Math.max(cut.lastIndexOf('. '), cut.lastIndexOf('? '), cut.lastIndexOf('! '));
+    const head = lastStop > 250 ? cut.slice(0, lastStop + 1) : cut;
+    return `${head} El análisis completo te lo dejé en pantalla.`;
   }
 }
 

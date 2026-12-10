@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { X, Brain, Send, Loader2, Sparkles, MessageSquare, BookOpen, CheckSquare, Calendar } from 'lucide-react';
+import { X, Brain, Send, Loader2, Sparkles, MessageSquare, BookOpen, CheckSquare, Calendar, Globe, ExternalLink } from 'lucide-react';
 import MarkdownText from './MarkdownText';
 
 const SUGGESTED_QUESTIONS = [
@@ -29,10 +29,11 @@ export default function SecondBrainModal({ isOpen, onClose, totalMeetings }) {
     setLoading(true);
 
     try {
+      const historyPayload = messages.slice(-8).map(m => ({ role: m.role, text: m.text }));
       const res = await fetch('/api/second-brain/ask', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ question: qText })
+        body: JSON.stringify({ question: qText, history: historyPayload })
       });
 
       const data = await res.json();
@@ -44,7 +45,11 @@ export default function SecondBrainModal({ isOpen, onClose, totalMeetings }) {
           role: 'assistant',
           text: data.answer,
           meetingsCount: data.totalMeetingsAnalyzed,
-          notesCount: data.totalNotesAnalyzed
+          transcriptsCount: data.transcriptsAnalyzed,
+          notesCount: data.totalNotesAnalyzed,
+          model: data.model || null,
+          grounded: Boolean(data.grounded),
+          sources: Array.isArray(data.sources) ? data.sources : []
         }
       ]);
     } catch (err) {
@@ -111,11 +116,34 @@ export default function SecondBrainModal({ isOpen, onClose, totalMeetings }) {
                 }`}
               >
                 {msg.role === 'user' ? <div className="whitespace-pre-line">{msg.text}</div> : <MarkdownText text={msg.text} />}
-                {(msg.meetingsCount !== undefined || msg.notesCount !== undefined) && (
-                  <div className="mt-2 pt-2 border-t border-slate-700/60 text-[10px] text-slate-400 flex items-center gap-2">
-                    <span>Indexado: {msg.meetingsCount || 0} reuniones</span>
-                    <span>•</span>
-                    <span>{msg.notesCount || 0} libretas</span>
+                {msg.role === 'assistant' && (msg.meetingsCount !== undefined || msg.notesCount !== undefined || msg.model || msg.grounded || (msg.sources && msg.sources.length > 0)) && (
+                  <div className="mt-2 pt-2 border-t border-slate-700/60 text-[10px] text-slate-400 flex flex-wrap items-center gap-1.5">
+                    {msg.meetingsCount !== undefined && <span>Indexado: {msg.meetingsCount || 0} reuniones</span>}
+                    {msg.transcriptsCount > 0 && <span>• {msg.transcriptsCount} transcripciones</span>}
+                    {msg.notesCount !== undefined && <span>• {msg.notesCount || 0} libretas</span>}
+                    {msg.model && (
+                      <span className="px-1.5 py-0.5 rounded-full bg-slate-900 border border-slate-700/70 text-slate-300 font-mono">
+                        {msg.model}
+                      </span>
+                    )}
+                    {msg.grounded && (
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-semibold">
+                        <Globe className="w-2.5 h-2.5" /> Web
+                      </span>
+                    )}
+                    {Array.isArray(msg.sources) && msg.sources.slice(0, 2).map((src, sIdx) => (
+                      <a
+                        key={sIdx}
+                        href={src.uri}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-indigo-500/10 border border-indigo-500/25 text-indigo-300 hover:text-indigo-200 truncate max-w-[160px]"
+                        title={src.title}
+                      >
+                        <ExternalLink className="w-2.5 h-2.5 shrink-0" />
+                        <span className="truncate">{src.title}</span>
+                      </a>
+                    ))}
                   </div>
                 )}
               </div>
