@@ -840,6 +840,9 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
     if (!isReasoningModel) {
       reqBody.response_format = { type: 'json_object' };
     }
+    if (/qwen3\.8-27b/i.test(modelToUse)) {
+      reqBody.max_tokens = 900;
+    }
 
     try {
       const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
@@ -1311,6 +1314,9 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
         };
         if (!isReasoningModel) {
           bodyObj.response_format = { type: 'json_object' };
+        }
+        if (/qwen3\.8-27b/i.test(modelName)) {
+          bodyObj.max_tokens = 900;
         }
         const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
           method: 'POST',
@@ -2637,6 +2643,15 @@ Devuelve ÚNICAMENTE un objeto JSON válido (sin markdown) con esta estructura e
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
 
+    const reqBody = {
+      model: targetModel,
+      messages,
+      temperature: 0.2
+    };
+    if (/qwen3\.8-27b/i.test(targetModel)) {
+      reqBody.max_tokens = 900;
+    }
+
     try {
       const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
         method: 'POST',
@@ -2644,11 +2659,7 @@ Devuelve ÚNICAMENTE un objeto JSON válido (sin markdown) con esta estructura e
           'Content-Type': 'application/json',
           'Authorization': `Bearer ${key}`
         },
-        body: JSON.stringify({
-          model: targetModel,
-          messages,
-          temperature: 0.2
-        }),
+        body: JSON.stringify(reqBody),
         signal: controller.signal
       });
       clearTimeout(timer);

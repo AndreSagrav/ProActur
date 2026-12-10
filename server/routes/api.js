@@ -46,7 +46,11 @@ router.get('/keep-alive', async (req, res) => {
     const result = await keepAliveSupabase();
     let mailSync = null;
     let modelSync = null;
-    if (req.query.sync === '1' || req.headers['x-vercel-cron']) {
+    const isVercelCron = Boolean(
+      req.headers['x-vercel-cron'] ||
+      String(req.headers['user-agent'] || '').toLowerCase().includes('vercel-cron')
+    );
+    if (req.query.sync === '1' || isVercelCron) {
       try {
         await bankMailService.syncFromCloud();
         const cfg = bankMailService.getConfig();
@@ -57,7 +61,7 @@ router.get('/keep-alive', async (req, res) => {
         mailSync = { success: false, error: e.message };
       }
     }
-    if (req.query.syncModels === '1' || req.headers['x-vercel-cron']) {
+    if (req.query.syncModels !== '0') {
       try {
         const snap = await modelRegistryService.getRegistrySnapshot();
         if (req.query.syncModels === '1' || snap.needsDailySync) {

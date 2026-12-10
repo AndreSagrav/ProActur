@@ -946,7 +946,7 @@ class ModelRegistryService {
             { role: 'user', content: CANARY_TEST_PROMPT }
           ],
           temperature: 0.0,
-          max_tokens: 1200
+          max_tokens: /qwen3\.8-27b/i.test(entry.model) ? 850 : 1200
         };
         if (!isReasoningModel) {
           groqBody.response_format = { type: 'json_object' };
