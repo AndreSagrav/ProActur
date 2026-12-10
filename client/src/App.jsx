@@ -189,6 +189,11 @@ export default function App() {
     }
   };
 
+  const handleReplaceMeeting = (updatedMeeting) => {
+    if (!updatedMeeting || !updatedMeeting.id) return;
+    setMeetings(prev => prev.map(m => m.id === updatedMeeting.id ? updatedMeeting : m));
+  };
+
   const handleDeleteMeeting = async (id) => {
     if (!confirm('Eliminar esta reunion y todas sus notas?')) return;
     try {
@@ -728,6 +733,7 @@ const handleNewNote = (linkedMeeting = null) => {
                 <MeetingDetails
                   meeting={selectedMeeting}
                   onUpdateMeeting={handleUpdateMeeting}
+                  onReplaceMeeting={handleReplaceMeeting}
                   onDeleteMeeting={handleDeleteMeeting}
                   onScheduleFollowUp={handleScheduleFollowUp}
                   onCreateNote={handleCreateNoteFromMeeting}

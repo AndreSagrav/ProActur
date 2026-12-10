@@ -3,7 +3,7 @@ import {
   CheckSquare, Square, ExternalLink, Share2, CheckCircle2,
   AlertTriangle, ChevronDown, ChevronUp, Calendar, User, Clock,
   Lightbulb, Target, FileText, Loader2, Trash2, BookOpen, CalendarPlus,
-  Copy, Check, Volume2, Brain, Send, Sparkles, MessageSquare, CornerDownLeft, GitMerge, Search, Globe
+  Copy, Check, Volume2, Brain, Send, Sparkles, MessageSquare, CornerDownLeft, GitMerge, Search, Globe, ShieldCheck, X
 } from 'lucide-react';
 import MarkdownText from './MarkdownText';
 
@@ -64,9 +64,12 @@ function dedupeActionItems(items = []) {
   return out;
 }
 
-export default function MeetingDetails({ meeting, onUpdateMeeting, onDeleteMeeting, onScheduleFollowUp, onCreateNote }) {
+export default function MeetingDetails({ meeting, onUpdateMeeting, onReplaceMeeting, onDeleteMeeting, onScheduleFollowUp, onCreateNote }) {
   const [syncingNotion, setSyncingNotion] = useState(false);
   const [syncStatus, setSyncStatus] = useState(null);
+  const [reauditing, setReauditing] = useState(false);
+  const [reauditReport, setReauditReport] = useState(() => meeting?.qualityAudit?.tripleVerified ? meeting.qualityAudit : null);
+  const [reauditError, setReauditError] = useState(null);
   const [showTranscript, setShowTranscript] = useState(false);
   const [mobileSection, setMobileSection] = useState('summary'); // 'summary' | 'tasks' | 'transcript' | 'ask'
   const [transcriptQuery, setTranscriptQuery] = useState('');
@@ -149,9 +152,36 @@ export default function MeetingDetails({ meeting, onUpdateMeeting, onDeleteMeeti
     }
   };
 
+  const handleTripleVerify = async () => {
+    if (!meeting?.id || reauditing) return;
+    setReauditing(true);
+    setReauditError(null);
+    try {
+      const res = await fetch(`${API}/api/meetings/${meeting.id}/reaudit`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' }
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      if (data.meeting) {
+        onReplaceMeeting?.(data.meeting);
+        setActionItems(dedupeActionItems(data.meeting.actionItems || []));
+      }
+      if (data.report) {
+        setReauditReport(data.report);
+      }
+    } catch (err) {
+      setReauditError(err.message || 'No se pudo completar la 3ª comprobación.');
+    } finally {
+      setReauditing(false);
+    }
+  };
+
   useEffect(() => {
     setActionItems(dedupeActionItems(meeting.actionItems || []));
     setSyncStatus(null);
+    setReauditError(null);
+    setReauditReport(meeting?.qualityAudit?.tripleVerified ? meeting.qualityAudit : null);
     setShowAllDecisions(false);
     setShowAllAdvice(false);
     setShowAllTasks(false);
@@ -246,6 +276,13 @@ export default function MeetingDetails({ meeting, onUpdateMeeting, onDeleteMeeti
               Minuta Maestra ({meeting.mergedSessionCount || 'Multi'} Sesiones Fusionadas)
             </span>
           )}
+
+          {(meeting.qualityAudit?.tripleVerified || (Array.isArray(meeting.tags) && meeting.tags.includes('verificada-3p'))) && (
+            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-bold text-[11px] shadow-sm">
+              <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+              ✓ Verificada (3 Pasadas)
+            </span>
+          )}
         </div>
 
         {/* Barra de Acciones Ejecutivas con Espacio Holgado y Cero Desborde */}
@@ -288,6 +325,28 @@ export default function MeetingDetails({ meeting, onUpdateMeeting, onDeleteMeeti
             </button>
           )}
 
+          {/* 3ª Comprobación Forense + Grounding Web */}
+          <button
+            type="button"
+            onClick={handleTripleVerify}
+            disabled={reauditing}
+            className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold bg-cyan-600/15 hover:bg-cyan-600/25 disabled:opacity-60 text-cyan-200 border border-cyan-500/30 transition-all shadow-sm active:scale-95"
+            title="Limpia bucles/errores ASR heredados, re-audita y verifica hechos con búsqueda web"
+          >
+            {reauditing ? (
+              <Loader2 className="w-3.5 h-3.5 text-cyan-400 animate-spin" />
+            ) : (
+              <ShieldCheck className="w-3.5 h-3.5 text-cyan-400" />
+            )}
+            <span>
+              {reauditing
+                ? 'Auditando 3ª Pasada...'
+                : meeting.qualityAudit?.tripleVerified
+                  ? 'Re-verificar (3ª Pasada)'
+                  : 'Verificar (3ª Pasada)'}
+            </span>
+          </button>
+
           {/* Delete */}
           {onDeleteMeeting && (
             <button
@@ -300,6 +359,144 @@ export default function MeetingDetails({ meeting, onUpdateMeeting, onDeleteMeeti
           )}
         </div>
       </div>
+
+      {/* Error de 3ª Comprobación */}
+      {reauditError && (
+        <div className="bg-red-950/30 border border-red-500/30 rounded-xl p-3 flex items-center justify-between gap-3 text-xs text-red-200">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+            <span>Error en 3ª comprobación: {reauditError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setReauditError(null)}
+            className="text-red-300 hover:text-white p-1"
+            title="Cerrar alerta"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Reporte Forense de 3ª Comprobación */}
+      {reauditReport && (
+        <div className="bg-cyan-950/20 border border-cyan-500/30 rounded-xl p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <ShieldCheck className="w-4 h-4 text-cyan-400" />
+              <span className="text-xs font-bold uppercase tracking-wider text-cyan-300">
+                Reporte de 3ª Comprobación
+              </span>
+              <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/15 border border-emerald-500/30 text-emerald-300">
+                Confianza {reauditReport.confidenceScore ?? '—'}/100
+              </span>
+              {reauditReport.pass3Model && (
+                <span className="px-2 py-0.5 rounded-full text-[11px] font-mono bg-slate-800/80 border border-slate-700 text-slate-300">
+                  {reauditReport.pass3Provider ? `${reauditReport.pass3Provider}: ` : ''}{reauditReport.pass3Model}
+                </span>
+              )}
+              {reauditReport.grounded && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-indigo-500/15 border border-indigo-500/30 text-indigo-300">
+                  <Globe className="w-3 h-3" /> Verificado en Web
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setReauditReport(null)}
+              className="text-slate-400 hover:text-slate-200 p-1 rounded-lg hover:bg-slate-800/60 transition-colors"
+              title="Ocultar reporte"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          {typeof reauditReport.transcriptCharsBefore === 'number' && typeof reauditReport.transcriptCharsAfter === 'number' && (
+            <div className="text-[11px] text-slate-400">
+              Transcripción auditada: {reauditReport.transcriptCharsBefore.toLocaleString()} → {reauditReport.transcriptCharsAfter.toLocaleString()} caracteres
+              {reauditReport.transcriptCharsBefore > reauditReport.transcriptCharsAfter
+                ? ` (${(reauditReport.transcriptCharsBefore - reauditReport.transcriptCharsAfter).toLocaleString()} caracteres de bucles/ruido removidos)`
+                : ''}
+            </div>
+          )}
+
+          {Array.isArray(reauditReport.asrCorrections) && reauditReport.asrCorrections.length > 0 && (
+            <div className="space-y-1">
+              <div className="text-[11px] font-bold text-amber-300 uppercase tracking-wide">
+                Correcciones fonéticas ASR ({reauditReport.asrCorrections.length})
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                {reauditReport.asrCorrections.map((c, idx) => (
+                  <div key={idx} className="text-xs bg-slate-900/70 border border-slate-800 rounded-lg px-2.5 py-1.5 text-slate-300">
+                    <span className="text-rose-300 line-through">{c.heard}</span>
+                    <span className="mx-1.5 text-slate-500">→</span>
+                    <span className="text-emerald-300 font-semibold">{c.corrected}</span>
+                    {c.reason && <p className="text-[11px] text-slate-400 mt-0.5">{c.reason}</p>}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {Array.isArray(reauditReport.verifiedFacts) && reauditReport.verifiedFacts.length > 0 && (
+            <div className="space-y-1">
+              <div className="text-[11px] font-bold text-cyan-300 uppercase tracking-wide">
+                Hechos y datos verificados ({reauditReport.verifiedFacts.length})
+              </div>
+              <div className="space-y-1">
+                {reauditReport.verifiedFacts.map((f, idx) => (
+                  <div key={idx} className="text-xs bg-slate-900/70 border border-slate-800 rounded-lg px-2.5 py-1.5 text-slate-300 flex items-start gap-2">
+                    <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase shrink-0 mt-0.5 ${
+                      f.status === 'confirmado'
+                        ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                        : f.status === 'corregido'
+                          ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                          : 'bg-slate-700/60 text-slate-300 border border-slate-600/40'
+                    }`}>
+                      {f.status || 'info'}
+                    </span>
+                    <div>
+                      <span className="text-slate-200 font-medium">{f.claim}</span>
+                      {f.detail && <p className="text-[11px] text-slate-400 mt-0.5">{f.detail}</p>}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {Array.isArray(reauditReport.noiseWarnings) && reauditReport.noiseWarnings.length > 0 && (
+            <div className="space-y-1">
+              <div className="text-[11px] font-bold text-slate-400 uppercase tracking-wide">
+                Alertas de ruido residual
+              </div>
+              <ul className="list-disc list-inside text-xs text-slate-400 space-y-0.5">
+                {reauditReport.noiseWarnings.map((w, idx) => (
+                  <li key={idx}>{w}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {Array.isArray(reauditReport.sources) && reauditReport.sources.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-cyan-500/20">
+              <span className="text-[11px] text-slate-400 font-semibold">Fuentes web:</span>
+              {reauditReport.sources.map((src, idx) => (
+                <a
+                  key={idx}
+                  href={src.uri || src.url || '#'}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 text-[11px] text-cyan-300 hover:text-cyan-200 underline decoration-cyan-500/40"
+                >
+                  <span>{src.title || src.uri || `Fuente ${idx + 1}`}</span>
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Control Segmentado Editorial (Solo Móvil < md): evita sábanas infinitas */}
       <div className="md:hidden grid grid-cols-4 p-1 bg-slate-950/90 border border-white/[0.08] rounded-2xl gap-1">

@@ -4,7 +4,7 @@ import MarkdownText from './MarkdownText';
 import {
   Mic, Square, Play, Upload, FileText, Loader2, Sparkles, Volume2, AlertCircle,
   CheckCircle2, CheckSquare, Clock, Zap, Brain, ShieldAlert, ArrowRight,
-  RotateCcw, ShieldCheck, Trash2, PenTool, Keyboard, BookOpen, Globe, ExternalLink
+  RotateCcw, ShieldCheck, Trash2, PenTool, Keyboard, BookOpen, Globe, ExternalLink, Monitor
 } from 'lucide-react';
 
 import {
@@ -205,6 +205,16 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
     try { return localStorage.getItem('proactur_audio_lang') || 'auto'; } catch (_) { return 'auto'; }
   });
   const audioLangRef = useRef(audioLanguage);
+  const [audioSource, setAudioSource] = useState(() => {
+    try { return localStorage.getItem('proactur_audio_source') || 'mic'; } catch (_) { return 'mic'; }
+  });
+  const audioSourceRef = useRef(audioSource);
+  const updateAudioSource = (nextSource) => {
+    setAudioSource(nextSource);
+    audioSourceRef.current = nextSource;
+    try { localStorage.setItem('proactur_audio_source', nextSource); } catch (_) {}
+  };
+  const canCaptureSystemAudio = typeof navigator !== 'undefined' && Boolean(navigator.mediaDevices?.getDisplayMedia);
 
   const mediaRecorderRef = useRef(null);
   const audioChunksRef = useRef([]);
@@ -617,22 +627,25 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
       analyser.smoothingTimeConstant = 0.2;
       analyserRef.current = analyser;
 
-      // Pre-amplificador de ganancia (x2.5) para capturar voces lejanas en seminarios + mezclador único
-      const preampGain = audioCtx.createGain();
-      preampGain.gain.value = 2.5;
+      // Mezclador único con ganancia diferenciada (x2.5 para micrófonos lejanos, x1.0 digital puro para audio de sistema/pestaña)
+      const mixBus = audioCtx.createGain();
+      mixBus.gain.value = 1.0;
 
       const mixDestination = audioCtx.createMediaStreamDestination();
       for (const s of streamList) {
         try {
           const src = audioCtx.createMediaStreamSource(s);
-          src.connect(preampGain);
+          const streamGain = audioCtx.createGain();
+          streamGain.gain.value = s?._isSystemAudio ? 1.0 : 2.5;
+          src.connect(streamGain);
+          streamGain.connect(mixBus);
         } catch (srcErr) {
           console.warn('[AudioContext Source Warn]', srcErr);
         }
       }
 
-      preampGain.connect(analyser);
-      preampGain.connect(mixDestination);
+      mixBus.connect(analyser);
+      mixBus.connect(mixDestination);
 
       // 1. Mantener AudioContext y subprocesos activos en segundo plano (pestañas minimizadas)
       try {
@@ -663,7 +676,7 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
           pushDownsampledPcm(audioEvent.inputBuffer.getChannelData(0), sourceRate, 1);
         };
 
-        preampGain.connect(scriptNode);
+        mixBus.connect(scriptNode);
         const zeroGain = audioCtx.createGain();
         zeroGain.gain.value = 0;
         scriptNode.connect(zeroGain);
@@ -1202,6 +1215,32 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
     return { streams: openedStreams, inputs, label: activeLabels || 'Micrófonos reales' };
   };
 
+  // Captura audio digital puro de pestaña/reunión/sistema operativo (Zoom, Meet, Teams, navegador) sin ecos ni ruido de sala
+  const openSystemAudioStream = async () => {
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+      throw new Error('Tu navegador o dispositivo no soporta captura de audio del sistema.');
+    }
+    const displayStream = await navigator.mediaDevices.getDisplayMedia({
+      video: true,
+      audio: {
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false
+      }
+    });
+    // Descartar video inmediatamente para evitar consumo innecesario; conservamos solo audio digital limpio
+    displayStream.getVideoTracks().forEach(t => t.stop());
+    const audioTracks = displayStream.getAudioTracks();
+    if (audioTracks.length === 0) {
+      displayStream.getTracks().forEach(t => t.stop());
+      throw new Error('No marcaste la casilla "Compartir audio de la pestaña / sistema". Vuelve a intentarlo.');
+    }
+    const audioOnlyStream = new MediaStream(audioTracks);
+    audioOnlyStream._isSystemAudio = true;
+    const label = audioTracks[0]?.label || 'Audio del Sistema / Pestaña';
+    return { stream: audioOnlyStream, label };
+  };
+
   const stopAllCaptureStreams = () => {
     stopDirectTrackProcessors();
     if (activeStreamRef.current) {
@@ -1267,23 +1306,32 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
       stopAllCaptureStreams();
     };
 
-    // Auto-recuperación si el sistema operativo o driver cierra el micrófono inesperadamente
+    // Auto-recuperación si el sistema operativo o driver cierra el micrófono o compartición inesperadamente
     rawStreams.forEach(rawS => {
       rawS.getAudioTracks().forEach(track => {
         track.onended = async () => {
           console.warn('[AudioTrack] Track finalizado por el sistema.');
-          if (isRecordingRef.current) {
-            setLiveStatusMessage('🔄 Reconectando micrófono automáticamente...');
-            try {
-              const { streams } = await openPhysicalAudioStreams(selectedDeviceId);
-              if (isRecordingRef.current && streams.length > 0) {
-                await attachRecorderToStream(streams, analysisIntervalMs);
-                setLiveStatusMessage('✓ Micrófono reconectado. Grabación continua activa.');
-              }
-            } catch (recErr) {
-              console.error('[AudioTrack Recovery Err]', recErr);
-              setLiveStatusMessage('⚠️ El sistema cerró el micrófono. Verifica permisos.');
+          if (!isRecordingRef.current) return;
+          if (rawS._isSystemAudio) {
+            if (audioSourceRef.current === 'system') {
+              setLiveStatusMessage('⚠️ Se detuvo el audio compartido de la pestaña/sistema.');
+              return;
             }
+            setLiveStatusMessage('🔄 Audio compartido detenido; manteniendo grabación con micrófono...');
+          } else {
+            setLiveStatusMessage('🔄 Reconectando micrófono automáticamente...');
+          }
+          try {
+            const { streams } = await openPhysicalAudioStreams(selectedDeviceId);
+            if (isRecordingRef.current && streams.length > 0) {
+              await attachRecorderToStream(streams, analysisIntervalMs);
+              setLiveStatusMessage(rawS._isSystemAudio
+                ? '✓ Continuando solo con micrófono físico.'
+                : '✓ Micrófono reconectado. Grabación continua activa.');
+            }
+          } catch (recErr) {
+            console.error('[AudioTrack Recovery Err]', recErr);
+            setLiveStatusMessage('⚠️ El sistema cerró la fuente de audio. Verifica permisos.');
           }
         };
         track.onmute = () => console.warn('[AudioTrack] Micrófono silenciado temporalmente por el SO');
@@ -1407,9 +1455,31 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
         });
       }
 
-      // Abrir micrófonos físicos reales (ignorando Wonder Microphone / virtuales mudos)
+      // Abrir fuente de audio según modo elegido: Micrófono, Sistema/Pestaña o Ambos mezclados
       const mobile = isMobileDevice();
-      const { streams, label: activeMicsLabel } = await openPhysicalAudioStreams(selectedDeviceId || 'auto-mix');
+      const sourceMode = canCaptureSystemAudio ? (audioSourceRef.current || 'mic') : 'mic';
+      let streams = [];
+      let activeMicsLabel = '';
+
+      if (sourceMode === 'system') {
+        const sys = await openSystemAudioStream();
+        streams = [sys.stream];
+        activeMicsLabel = `🖥️ ${sys.label}`;
+      } else if (sourceMode === 'both') {
+        const sys = await openSystemAudioStream();
+        try {
+          const micRes = await openPhysicalAudioStreams(selectedDeviceId || 'auto-mix');
+          streams = [sys.stream, ...micRes.streams];
+          activeMicsLabel = `🖥️ ${sys.label} + 🎙️ ${micRes.label}`;
+        } catch (micErr) {
+          sys.stream.getTracks().forEach(t => t.stop());
+          throw micErr;
+        }
+      } else {
+        const micRes = await openPhysicalAudioStreams(selectedDeviceId || 'auto-mix');
+        streams = micRes.streams;
+        activeMicsLabel = micRes.label;
+      }
 
       const createdMs = isResuming && createdAt ? new Date(createdAt).getTime() : NaN;
       const keepElapsed = isResuming && Number.isFinite(createdMs) && createdMs <= Date.now() && (Date.now() - createdMs) < 16 * 3600 * 1000;
@@ -1441,7 +1511,7 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
 
           if (audioLevelRef.current === 0) {
             zeroAudioSecondsRef.current += 1;
-            if (zeroAudioSecondsRef.current >= 5 && !autoSwitchedRef.current) {
+            if (zeroAudioSecondsRef.current >= 5 && !autoSwitchedRef.current && audioSourceRef.current === 'mic') {
               autoSwitchedRef.current = true;
               try {
                 if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
@@ -1524,13 +1594,24 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
         })?.catch?.(() => {});
       } catch (_) {}
 
-      // Reconocimiento de voz nativo en paralelo
-      recognitionRef.current = initSpeechRecognition();
-      setLiveStatusMessage(`🎙️ Capturando: ${activeMicsLabel} (resiste minimizado y cambio de pestañas).`);
+      // Reconocimiento de voz nativo en paralelo (en modo solo sistema no depende de micrófono local)
+      recognitionRef.current = audioSourceRef.current === 'system' ? null : initSpeechRecognition();
+      setLiveStatusMessage(
+        audioSourceRef.current === 'system'
+          ? `🖥️ Capturando audio digital directo: ${activeMicsLabel}`
+          : `🎙️ Capturando: ${activeMicsLabel} (resiste minimizado y cambio de pestañas).`
+      );
 
     } catch (err) {
-      console.error('Error accediendo al microfono:', err);
-      setError('No se pudo acceder al microfono. Por favor concede permisos en tu navegador.');
+      console.error('Error accediendo a fuente de audio:', err);
+      const isSystemMode = audioSourceRef.current === 'system' || audioSourceRef.current === 'both';
+      setError(
+        err?.message && err.message.includes('Compartir audio')
+          ? err.message
+          : isSystemMode
+            ? 'No se pudo capturar el audio del sistema/pestaña. Selecciona la pestaña o pantalla y marca "Compartir audio".'
+            : 'No se pudo acceder al microfono. Por favor concede permisos en tu navegador.'
+      );
     }
   };
 
@@ -2090,6 +2171,35 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
               ))}
             </div>
           </div>
+
+          {canCaptureSystemAudio && (
+            <div className="flex flex-wrap items-center justify-between gap-2 mt-2 pt-2 border-t border-slate-800/70">
+              <span className="text-[11px] text-slate-400 flex items-center gap-1.5 font-medium">
+                <Monitor className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                <span>Fuente de audio:</span>
+              </span>
+              <div className="inline-flex items-center bg-slate-950 p-0.5 rounded-xl border border-slate-800 gap-0.5">
+                {[
+                  { id: 'mic', label: '🎙️ Micrófono' },
+                  { id: 'system', label: '🖥️ Sistema / Pestaña' },
+                  { id: 'both', label: '🎙️+🖥️ Ambos' }
+                ].map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => updateAudioSource(opt.id)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all ${
+                      audioSource === opt.id
+                        ? 'bg-cyan-600 text-white shadow-sm'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
 

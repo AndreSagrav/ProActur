@@ -22,7 +22,7 @@ module.exports = {
 
   GROQ_API_KEY: process.env.GROQ_API_KEY || '',
   GROQ_CHAT_MODEL: process.env.GROQ_CHAT_MODEL || 'openai/gpt-oss-120b',
-  GROQ_WHISPER_MODEL: process.env.GROQ_WHISPER_MODEL || 'whisper-large-v3-turbo',
+  GROQ_WHISPER_MODEL: process.env.GROQ_WHISPER_MODEL || 'whisper-large-v3',
   WHISPER_LANGUAGE: process.env.WHISPER_LANGUAGE || 'auto',
 
   CEREBRAS_API_KEY: process.env.CEREBRAS_API_KEY || '',

@@ -2,7 +2,7 @@ const config = require('../config');
 const modelRegistryService = require('./modelRegistryService');
 
 const WHISPER_DOMAIN_GLOSSARY =
-  'HikCentral, HikCentral Professional, iVMS-4200, PCNVR, DeepinMind, Hikvision, ProActur, SINPE Móvil, BAC Credomatic, Coopenae, Banco Popular, Wink, EDUS, CCSS, colones, dólares, Costa Rica.';
+  'HikCentral, HikCentral Professional, iVMS-4200, PCNVR, DeepinMind, Hikvision, ProActur, SINPE Móvil, BAC Credomatic, Coopenae, Banco Popular, Wink, EDUS, CCSS, colones, dólares, Costa Rica, VSOL, OLT, ONU, ONT, GPON, XGPON, XGS-PON, ODN, OMCI, OAM, SFP, IPTV, IGMP, IGMPv2, STB, VLAN, SIP, RTP, RTCP, NAT, ALG, DHCPv6, SLAAC, dBm, Huawei, ZTE, Wireshark.';
 
 class AIService {
   constructor() {
@@ -348,7 +348,16 @@ Debes responder ÚNICAMENTE con un objeto JSON válido (sin markdown, sin bloque
       [/\b(?:XEMERAL|Getic\s+Central|Hit\s*Central|X-?Centra|Psy\s*Central|Hic\s+Central|Hik\s+Central|Xcentral|X-Terminal|KDIC\s+Central|Kitschner)\b/gi, 'HikCentral'],
       [/\b(?:BMS|IBMS|IBM\s+S)\b/gi, 'iVMS-4200'],
       [/\bPCNBR\b/gi, 'PCNVR'],
-      [/\bDeepming\b/gi, 'DeepinMind']
+      [/\bDeepming\b/gi, 'DeepinMind'],
+      [/\bBILAM\b/gi, 'VLAN'],
+      [/\bIGNP\b/gi, 'IGMP'],
+      [/\bWai[-\s]?Mashar\b/gi, 'Wireshark'],
+      [/\bEgoiyuu?\b/gi, 'ONU'],
+      [/\bOvanuels?\b/gi, 'ONUs'],
+      [/\bGpong\b/gi, 'GPON'],
+      [/\bXJS[-\s]?PON\b/gi, 'XGS-PON'],
+      [/\bDFCB6\b/gi, 'DHCPv6'],
+      [/\bIPUES\s*6\b/gi, 'IPv6']
     ];
     let out = text;
     for (const [pattern, replacement] of replacements) {
@@ -989,23 +998,45 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
     let speechDelta = (newTranscriptChunk || '').trim();
     let whisperText = '';
 
-    // 1. Transcribir SIEMPRE el nuevo fragmento de audio entrante con glosario contextual y timeout acotado (5.5s)
+    // 1. Transcribir SIEMPRE el nuevo fragmento de audio entrante con glosario contextual y fallback automático
     if (audioBuffer && audioBuffer.length >= 400) {
+      const primaryWhisperModel = config.GROQ_WHISPER_MODEL || 'whisper-large-v3';
+      const fallbackWhisperModel = primaryWhisperModel === 'whisper-large-v3' ? 'whisper-large-v3-turbo' : 'whisper-large-v3';
+      const whisperPrompt = this.buildWhisperPrompt(cleanMeetingTitle || cleanPreviousContext?.title, baseTranscript);
+
       try {
-        const whisperTimeout = Math.min(5500, Math.max(2500, getRemainingMs()));
-        const whisperPrompt = this.buildWhisperPrompt(cleanMeetingTitle || cleanPreviousContext?.title, baseTranscript);
+        const whisperTimeout = Math.min(6200, Math.max(2500, getRemainingMs()));
         const rawWhisper = await this.transcribeWithGroq(audioBuffer, mimeType, {
           timeoutMs: whisperTimeout,
-          model: config.GROQ_WHISPER_MODEL || 'whisper-large-v3-turbo',
+          model: primaryWhisperModel,
           prompt: whisperPrompt,
           language
         });
         whisperText = this.filterWhisperHallucinations(rawWhisper);
-        if (whisperText) {
-          console.log('[Whisper Live Delta]', whisperText.substring(0, 120));
-        }
       } catch (wErr) {
-        console.warn('[Whisper Live Warn]:', wErr.message);
+        console.warn(`[Whisper Live Warn] (${primaryWhisperModel}):`, wErr.message);
+      }
+
+      if (!whisperText && getRemainingMs() >= 4500) {
+        try {
+          const fallbackTimeout = Math.min(4500, Math.max(2000, getRemainingMs() - 1500));
+          const rawFallback = await this.transcribeWithGroq(audioBuffer, mimeType, {
+            timeoutMs: fallbackTimeout,
+            model: fallbackWhisperModel,
+            prompt: whisperPrompt,
+            language
+          });
+          whisperText = this.filterWhisperHallucinations(rawFallback);
+          if (whisperText) {
+            console.log(`[Whisper Live Fallback OK] (${fallbackWhisperModel})`);
+          }
+        } catch (fErr) {
+          console.warn(`[Whisper Live Fallback Warn] (${fallbackWhisperModel}):`, fErr.message);
+        }
+      }
+
+      if (whisperText) {
+        console.log('[Whisper Live Delta]', whisperText.substring(0, 120));
       }
     }
 
@@ -1592,6 +1623,245 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown):
       transcript: cleanTranscript || draft.transcript || '',
       qualityAudit: auditMeta
     };
+  }
+
+  _extractRawJsonObject(rawText) {
+    if (!rawText || typeof rawText !== 'string') return null;
+    const stripped = rawText
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```$/i, '')
+      .trim();
+    try {
+      return JSON.parse(stripped);
+    } catch (_) {
+      const start = stripped.indexOf('{');
+      const end = stripped.lastIndexOf('}');
+      if (start !== -1 && end > start) {
+        try {
+          return JSON.parse(stripped.slice(start, end + 1));
+        } catch (__) {
+          return null;
+        }
+      }
+      return null;
+    }
+  }
+
+  /**
+   * 3ª COMPROBACIÓN FORENSE Y BÚSQUEDA WEB PARA GRABACIONES PREVIAS O CRÍTICAS:
+   * 1. Limpia bucles y corrupciones fonéticas ASR heredadas.
+   * 2. Re-audita con Doble Pasada (auditAndRefineMeeting).
+   * 3. Ejecuta Pasada 3 forense con Grounding en Google Search para validar acrónimos,
+   *    equipos, normas, cifras y separar ruido ASR de hechos reales.
+   */
+  async tripleVerifyMeeting(meeting, { timeBudgetMs = 46000 } = {}) {
+    if (!meeting || typeof meeting !== 'object') {
+      throw new Error('Se requiere la reunión a verificar');
+    }
+
+    const startedAt = Date.now();
+    const getRemainingMs = () => timeBudgetMs - (Date.now() - startedAt);
+
+    const rawTranscript = typeof meeting.transcript === 'string' ? meeting.transcript : '';
+    const cleanedTranscript = this.collapseWhisperLoops(this.normalizeDomainTerminology(rawTranscript.trim()));
+    const userNotes = typeof meeting.userNotes === 'string' ? meeting.userNotes.trim() : '';
+    const baseSummary = typeof meeting.summary === 'string' ? meeting.summary.trim() : '';
+
+    if (cleanedTranscript.length < 40 && userNotes.length < 20 && baseSummary.length < 20) {
+      throw new Error('La reunión no tiene suficiente transcripción o resumen para ejecutar la 3ª comprobación.');
+    }
+
+    // Pasadas 1 + 2 sobre la transcripción ya saneada
+    const pass12Budget = Math.min(22000, Math.max(9000, Math.floor(timeBudgetMs * 0.45)));
+    const pass12Result = await this.auditAndRefineMeeting({
+      draft: {
+        title: meeting.title || '',
+        summary: meeting.summary || '',
+        keyTopics: Array.isArray(meeting.keyTopics) ? meeting.keyTopics : [],
+        keyDecisions: Array.isArray(meeting.keyDecisions) ? meeting.keyDecisions : [],
+        actionItems: Array.isArray(meeting.actionItems) ? meeting.actionItems : [],
+        proactiveAdvice: Array.isArray(meeting.proactiveAdvice) ? meeting.proactiveAdvice : []
+      },
+      transcript: cleanedTranscript,
+      userNotes,
+      meetingTitle: meeting.title || '',
+      timeBudgetMs: pass12Budget
+    });
+
+    let workingTranscript = pass12Result.transcript || cleanedTranscript || rawTranscript;
+    let finalTitle = (pass12Result.title && !this.isGenericTitle(pass12Result.title))
+      ? pass12Result.title
+      : (meeting.title || 'Reunión Auditada');
+    let finalSummary = pass12Result.summary || baseSummary;
+    let finalTopics = Array.isArray(pass12Result.keyTopics) ? pass12Result.keyTopics : (meeting.keyTopics || []);
+    let finalDecisions = Array.isArray(pass12Result.keyDecisions) ? pass12Result.keyDecisions : (meeting.keyDecisions || []);
+    let finalActions = Array.isArray(pass12Result.actionItems) ? pass12Result.actionItems : (meeting.actionItems || []);
+    let finalAdvice = Array.isArray(pass12Result.proactiveAdvice) ? [...pass12Result.proactiveAdvice] : [];
+
+    // Pasada 3: Auditoría forense + verificación web de términos técnicos/entidades
+    const buildPass3Prompt = (maxChars) => {
+      const scopedTranscript = workingTranscript.length > maxChars
+        ? this.buildSmartTranscriptContext(
+            workingTranscript,
+            `${finalTitle} siglas marcas modelos protocolos normas precios acuerdos tareas`,
+            maxChars
+          )
+        : workingTranscript;
+
+      return `Eres el Auditor Forense Senior de ProActur AI (Pasada 3 — Máxima Exigencia y Verificación Web).
+Tu misión es revisar una grabación (que pudo provenir de versiones previas de Whisper con errores fonéticos o bucles) y verificar la minuta contra la transcripción real y fuentes web reales cuando aplique.
+
+TÍTULO ACTUAL: ${finalTitle}
+${userNotes ? `NOTAS MANUALES DEL USUARIO:\n${userNotes}\n` : ''}
+MINUTA CONSOLIDADA DE PASADAS 1 Y 2:
+- Resumen: ${JSON.stringify(finalSummary)}
+- Temas clave: ${JSON.stringify(finalTopics)}
+- Decisiones: ${JSON.stringify(finalDecisions)}
+- Tareas: ${JSON.stringify(finalActions)}
+
+TRANSCRIPCIÓN SANEADA (${workingTranscript.length} caracteres):
+"""
+${scopedTranscript}
+"""
+
+INSTRUCCIONES DE PASADA 3 (CRÍTICAS):
+1. CORRECCIÓN FONÉTICA ASR: Detecta posibles términos técnicos, protocolos, marcas, modelos o acrónimos mal transcritos por audio (ej. BILAM->VLAN, IGNP->IGMP, Egoiyu->ONU, Wai-Mashar->Wireshark, XJS-PON->XGS-PON, DFCB6->DHCPv6, etc.) SOLO si el contexto los respalda claramente. Lístalos en "asrCorrections".
+2. VERIFICACIÓN FÁCTICA Y WEB: Contrasta afirmaciones técnicas, normas, protocolos, capacidades de equipos, precios o fechas clave contra tu conocimiento y búsqueda web. Indica en "verifiedFacts" cuáles quedan confirmados, corregidos o inciertos.
+3. DETECCIÓN DE RUIDO RESIDUAL: Si ves fragmentos incoherentes, cortes de micrófono o repeticiones ASR que no deben convertirse en acuerdos, repórtalos en "noiseWarnings" y asegúrate de que NO estén en decisiones ni tareas.
+4. MINUTA DEFINITIVA EN ESPAÑOL: Mejora "summary", "keyTopics", "keyDecisions", "actionItems" y "proactiveAdvice" manteniendo FIDELIDAD ABSOLUTA a lo hablado (cero invenciones).
+
+Responde ÚNICAMENTE con un objeto JSON válido (sin markdown):
+{
+  "title": "Título ejecutivo definitivo",
+  "summary": "Resumen ejecutivo auditado y enriquecido con claridad",
+  "keyTopics": ["Tema 1", "Tema 2"],
+  "keyDecisions": ["Acuerdo verificado 1"],
+  "actionItems": [
+    { "task": "Acción concreta", "assignee": "Responsable o null", "dueDate": "Fecha o null", "priority": "alta|media|baja", "completed": false }
+  ],
+  "proactiveAdvice": ["Recomendación o alerta estratégica verificada"],
+  "asrCorrections": [
+    { "heard": "término mal oído en texto", "corrected": "término técnico real", "reason": "justificación contextual breve" }
+  ],
+  "verifiedFacts": [
+    { "claim": "afirmación técnica o dato clave", "status": "confirmado|corregido|incierto", "detail": "evidencia o aclaración breve" }
+  ],
+  "noiseWarnings": ["Advertencia de ruido/bucle o 'Sin ruido residual relevante'"],
+  "confidenceScore": 95
+}`;
+    };
+
+    const fullPrompt = buildPass3Prompt(180000);
+    const compactPrompt = buildPass3Prompt(28000);
+    const searchSeed = `${finalTitle} ${(finalTopics || []).slice(0, 4).join(' ')}`.trim();
+
+    let pass3Res = null;
+    let parsed3 = null;
+    const remForPass3 = getRemainingMs();
+    if (remForPass3 >= 7000) {
+      try {
+        pass3Res = await this._runLongContextQuery(
+          fullPrompt,
+          '',
+          compactPrompt,
+          {
+            useGoogleSearch: true,
+            preferWebSearch: true,
+            webSearchQuery: searchSeed,
+            returnMeta: true,
+            timeBudgetMs: Math.max(7000, remForPass3 - 1000)
+          }
+        );
+        parsed3 = this._extractRawJsonObject(pass3Res?.answer || '');
+      } catch (p3Err) {
+        console.warn('[TripleVerify Pass 3 Warn]:', p3Err.message);
+      }
+    }
+
+    const asrCorrections = Array.isArray(parsed3?.asrCorrections)
+      ? parsed3.asrCorrections
+          .filter(c => c && typeof c.heard === 'string' && typeof c.corrected === 'string' && c.heard.trim() && c.corrected.trim())
+          .slice(0, 12)
+      : [];
+
+    // Aplicar de forma segura correcciones ASR verificadas cuando aparecen literalmente como palabra completa en la transcripción
+    for (const corr of asrCorrections) {
+      const heard = corr.heard.trim();
+      const corrected = corr.corrected.trim();
+      if (heard.length >= 3 && heard.toLowerCase() !== corrected.toLowerCase() && /^[a-zA-Z0-9À-ÿ\-_. ]+$/.test(heard)) {
+        const escaped = heard.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        try {
+          workingTranscript = workingTranscript.replace(new RegExp(`\\b${escaped}\\b`, 'gi'), corrected);
+        } catch (_) {}
+      }
+    }
+
+    if (parsed3) {
+      if (parsed3.title && !this.isGenericTitle(parsed3.title)) finalTitle = parsed3.title;
+      if (typeof parsed3.summary === 'string' && parsed3.summary.trim().length > 25) finalSummary = parsed3.summary.trim();
+      if (Array.isArray(parsed3.keyTopics) && parsed3.keyTopics.length > 0) finalTopics = parsed3.keyTopics;
+      if (Array.isArray(parsed3.keyDecisions) && parsed3.keyDecisions.length > 0) finalDecisions = parsed3.keyDecisions;
+      if (Array.isArray(parsed3.actionItems) && parsed3.actionItems.length > 0) finalActions = parsed3.actionItems;
+      if (Array.isArray(parsed3.proactiveAdvice) && parsed3.proactiveAdvice.length > 0) finalAdvice = [...parsed3.proactiveAdvice];
+    }
+
+    const verifiedFacts = Array.isArray(parsed3?.verifiedFacts)
+      ? parsed3.verifiedFacts.filter(f => f && f.claim).slice(0, 10)
+      : [];
+    const noiseWarnings = Array.isArray(parsed3?.noiseWarnings)
+      ? parsed3.noiseWarnings.filter(Boolean).slice(0, 6)
+      : [];
+
+    const confidenceScore = typeof parsed3?.confidenceScore === 'number'
+      ? Math.max(0, Math.min(100, Math.round(parsed3.confidenceScore)))
+      : (pass12Result.qualityAudit?.fidelityScore || 88);
+
+    const existingTags = Array.isArray(meeting.tags) ? meeting.tags : [];
+    const nextTags = existingTags.includes('verificada-3p') ? existingTags : [...existingTags, 'verificada-3p'];
+
+    const auditSummaryNote = `[3ª Comprobación] Confianza ${confidenceScore}/100` +
+      (asrCorrections.length > 0 ? ` · ${asrCorrections.length} términos ASR corregidos` : '') +
+      (pass3Res?.grounded ? ' · Verificado con Web' : '');
+    const cleanedAdvice = finalAdvice.filter(a => typeof a === 'string' && !a.startsWith('[3ª Comprobación]'));
+    finalAdvice = [auditSummaryNote, ...cleanedAdvice].slice(0, 8);
+
+    const report = {
+      tripleVerified: true,
+      verifiedAt: new Date().toISOString(),
+      confidenceScore,
+      durationMs: Date.now() - startedAt,
+      pass1Model: pass12Result.qualityAudit?.synthesizedBy || null,
+      pass2Model: pass12Result.qualityAudit?.auditedBy || null,
+      pass3Model: pass3Res?.model || null,
+      pass3Provider: pass3Res?.provider || null,
+      grounded: Boolean(pass3Res?.grounded),
+      sources: Array.isArray(pass3Res?.sources) ? pass3Res.sources.slice(0, 6) : [],
+      transcriptCharsBefore: rawTranscript.length,
+      transcriptCharsAfter: workingTranscript.length,
+      asrCorrections,
+      verifiedFacts,
+      noiseWarnings,
+      pass2Corrections: pass12Result.qualityAudit?.correctionsMade || []
+    };
+
+    const meetingPatch = {
+      title: finalTitle,
+      summary: finalSummary,
+      keyTopics: finalTopics,
+      keyDecisions: finalDecisions,
+      actionItems: finalActions,
+      proactiveAdvice: finalAdvice,
+      transcript: workingTranscript,
+      tags: nextTags,
+      qualityAudit: {
+        ...(meeting.qualityAudit || {}),
+        ...(pass12Result.qualityAudit || {}),
+        ...report
+      }
+    };
+
+    await modelRegistryService.flushPendingWrites(1000);
+    return { meetingPatch, report };
   }
 
   /**

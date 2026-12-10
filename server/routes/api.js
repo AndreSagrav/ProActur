@@ -1054,6 +1054,30 @@ router.post('/meetings/:id/ask', async (req, res) => {
   }
 });
 
+// 3ª comprobación forense + limpieza ASR + grounding web para grabaciones previas o críticas
+router.post('/meetings/:id/reaudit', async (req, res) => {
+  try {
+    const meeting = await storageService.getMeetingById(req.params.id);
+    if (!meeting) {
+      return res.status(404).json({ error: 'Reunión no encontrada' });
+    }
+
+    const { meetingPatch, report } = await aiService.tripleVerifyMeeting(meeting, {
+      timeBudgetMs: 46000
+    });
+
+    const updated = await storageService.updateMeeting(meeting.id, meetingPatch);
+    res.json({
+      success: true,
+      meeting: updated || { ...meeting, ...meetingPatch },
+      report
+    });
+  } catch (err) {
+    console.error('[Meeting Triple Reaudit Error]:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // ==========================================
 // FINANZAS & CUENTAS (MÓDULO CENTRO DE MANDO)
 // ==========================================
