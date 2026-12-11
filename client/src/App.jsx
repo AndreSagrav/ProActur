@@ -27,6 +27,22 @@ import ConversationalAssistantModal from './components/ConversationalAssistantMo
 
 const API = import.meta.env.VITE_API_URL || '';
 
+function getCompactSessionBadge(m = {}) {
+  const map = {
+    capacitacion: '🎓 Capacitación',
+    certificacion: '🏅 Certificación',
+    curso: '📚 Curso',
+    taller: '🛠️ Taller'
+  };
+  if (m?.sessionType && map[m.sessionType]) return map[m.sessionType];
+  const txt = `${m?.title || ''} ${m?.summary || ''} ${(m?.keyTopics || []).join(' ')}`;
+  if (/\b(?:certificaci[oó]n|certification|examen|bcia|hcna|hcia|ccna)\b/i.test(txt)) return '🏅 Certificación';
+  if (m?.source === 'merged-series' || /\b(?:capacitaci[oó]n|training|troubleshooting|diccionario|webinar)\b/i.test(txt)) return '🎓 Capacitación';
+  if (/\b(?:curso|seminario|clase|cap[ií]tulo|chapter)\b/i.test(txt)) return '📚 Curso';
+  if (/\b(?:taller|laboratorio|workshop)\b/i.test(txt)) return '🛠️ Taller';
+  return null;
+}
+
 export default function App() {
   const { isMobile, isTablet, isDesktop, isCompact } = useDeviceType();
   const { theme, setTheme, THEMES, fontSize, setFontSize } = useTheme();
@@ -687,12 +703,29 @@ const handleNewNote = (linkedMeeting = null) => {
                                 {new Date(m.createdAt || Date.now()).toLocaleDateString('es-ES', { month: 'short', day: 'numeric' })}
                               </span>
 
-                              {(m.isMergedSeries || m.source === 'merged-series') && (
-                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/20 text-amber-300 text-[10px] font-bold">
-                                  <GitMerge className="w-3 h-3" />
-                                  Maestra
-                                </span>
-                              )}
+                              <div className="flex items-center gap-1 flex-wrap justify-end">
+                                {(() => {
+                                  const typeBadge = getCompactSessionBadge(m);
+                                  return typeBadge ? (
+                                    <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-cyan-500/15 text-cyan-200 text-[10px] font-bold">
+                                      {typeBadge}
+                                    </span>
+                                  ) : null;
+                                })()}
+
+                                {Array.isArray(m.supportMaterials) && m.supportMaterials.length > 0 && (
+                                  <span className="inline-flex items-center px-1.5 py-0.5 rounded-md bg-slate-800 text-amber-300 text-[10px] font-bold border border-amber-500/25">
+                                    📎 {m.supportMaterials.length}
+                                  </span>
+                                )}
+
+                                {(m.isMergedSeries || m.source === 'merged-series') && (
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/20 text-amber-300 text-[10px] font-bold">
+                                    <GitMerge className="w-3 h-3" />
+                                    Maestra
+                                  </span>
+                                )}
+                              </div>
                             </div>
 
                             <h4 className="text-sm font-semibold text-slate-100 group-hover:text-indigo-300 transition-colors line-clamp-1">

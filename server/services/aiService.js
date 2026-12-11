@@ -1625,6 +1625,483 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown):
     };
   }
 
+  classifySessionType(meeting = {}, { force = false } = {}) {
+    const validTypes = ['capacitacion', 'certificacion', 'curso', 'taller', 'reunion'];
+    if (!force && meeting?.sessionType && validTypes.includes(meeting.sessionType)) {
+      return meeting.sessionType;
+    }
+
+    const text = [
+      meeting?.title || '',
+      meeting?.summary || '',
+      Array.isArray(meeting?.keyTopics) ? meeting.keyTopics.join(' ') : '',
+      Array.isArray(meeting?.tags) ? meeting.tags.join(' ') : '',
+      String(meeting?.transcript || '').slice(0, 4000)
+    ].join(' ');
+
+    if (/\b(?:certificaci[oó]n|certification|examen|exam|bcia|hcna|hcia|ccna|simulacro|cuestionario\s+de\s+aprobaci[oó]n)\b/i.test(text)) {
+      return 'certificacion';
+    }
+    if (meeting?.source === 'merged-series' || /\b(?:capacitaci[oó]n|training|troubleshooting|diccionario|instructor|diapositiva|slides?|ppt|m[oó]dulo|jornada|webinar|q&a|chat\s*box)\b/i.test(text)) {
+      return 'capacitacion';
+    }
+    if (/\b(?:curso|seminario|clase|lecci[oó]n|cap[ií]tulo|chapter|temario|course|seminar)\b/i.test(text)) {
+      return 'curso';
+    }
+    if (/\b(?:taller|laboratorio|workshop|pr[aá]ctica\s+guiada)\b/i.test(text)) {
+      return 'taller';
+    }
+    return 'reunion';
+  }
+
+  _formatSupportMaterialsContext(materials = [], maxChars = 40000) {
+    if (!Array.isArray(materials) || materials.length === 0) return '';
+    const labels = {
+      pdf: 'PDF / PRESENTACIÓN VISUAL',
+      image: 'IMAGEN / DIAPOSITIVA',
+      youtube: 'VIDEO YOUTUBE VISTO POR IA',
+      link: 'ENLACE TÉCNICO',
+      text: 'DOCUMENTO DE TEXTO'
+    };
+    const perItemBudget = Math.max(1200, Math.floor(maxChars / Math.min(materials.length, 8)));
+    const blocks = [];
+    let totalLen = 0;
+
+    for (let i = 0; i < materials.length; i++) {
+      const m = materials[i];
+      if (!m || typeof m !== 'object') continue;
+      const tag = labels[m.kind] || 'MATERIAL DE APOYO';
+      const insights = Array.isArray(m.visualInsights) && m.visualInsights.length > 0
+        ? `Hallazgos visuales / diagramas:\n${m.visualInsights.slice(0, 10).map(v => `  • ${v}`).join('\n')}`
+        : '';
+      const rawContent = String(m.extractedContent || '').trim();
+      const overhead = (m.title || '').length + (m.summary || '').length + insights.length + 160;
+      const contentBudget = Math.max(400, perItemBudget - overhead);
+      const slicedContent = rawContent.length > contentBudget
+        ? `${rawContent.slice(0, contentBudget)}... [recortado]`
+        : rawContent;
+
+      const block = [
+        `--- [${tag} #${i + 1}: "${m.title || 'Sin título'}"] ---`,
+        m.url ? `URL: ${m.url}` : null,
+        m.visualAnalyzed ? 'Analizado visualmente (diapositivas/diagramas/video): Sí' : null,
+        m.summary ? `Síntesis: ${m.summary}` : null,
+        insights || null,
+        slicedContent ? `Contenido extraído:\n${slicedContent}` : null
+      ].filter(Boolean).join('\n');
+
+      if (totalLen + block.length > maxChars && blocks.length > 0) break;
+      blocks.push(block);
+      totalLen += block.length + 2;
+    }
+
+    return blocks.join('\n\n');
+  }
+
+  _extractYoutubeId(rawUrl = '') {
+    const str = String(rawUrl || '').trim();
+    if (!str) return null;
+    try {
+      const u = new URL(str);
+      const host = u.hostname.replace(/^www\./i, '').toLowerCase();
+      if (host === 'youtu.be') {
+        const id = u.pathname.replace(/^\/+/, '').split('/')[0];
+        return /^[a-zA-Z0-9_-]{11}$/.test(id) ? id : null;
+      }
+      if (host === 'youtube.com' || host === 'm.youtube.com' || host === 'music.youtube.com') {
+        const vParam = u.searchParams.get('v');
+        if (vParam && /^[a-zA-Z0-9_-]{11}$/.test(vParam)) return vParam;
+        const pathMatch = u.pathname.match(/^\/(?:shorts|live|embed)\/([a-zA-Z0-9_-]{11})/);
+        if (pathMatch) return pathMatch[1];
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  _isSafeExternalUrl(rawUrl = '') {
+    try {
+      const u = new URL(String(rawUrl || '').trim());
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+      const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+      if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) return false;
+      if (/^(?:127\.|10\.|192\.168\.|169\.254\.|0\.0\.0\.0|::1$)/.test(host)) return false;
+      if (/^172\.(?:1[6-9]|2\d|3[0-1])\./.test(host)) return false;
+      if (/^f[cd][0-9a-f]{2}:/i.test(host)) return false;
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  _normalizeRemoteDownloadUrl(rawUrl = '') {
+    const str = String(rawUrl || '').trim();
+    const gdriveMatch = str.match(/drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]+)/i);
+    if (gdriveMatch) {
+      return `https://drive.google.com/uc?export=download&id=${gdriveMatch[1]}`;
+    }
+    const gdriveOpen = str.match(/drive\.google\.com\/open\?id=([a-zA-Z0-9_-]+)/i);
+    if (gdriveOpen) {
+      return `https://drive.google.com/uc?export=download&id=${gdriveOpen[1]}`;
+    }
+    return str;
+  }
+
+  async _callGeminiMultimodalJson(parts = [], timeoutMs = 38000) {
+    const key = config.GEMINI_API_KEY;
+    if (!key) throw new Error('GEMINI_API_KEY no configurada para análisis visual.');
+
+    let rankedGemini = await modelRegistryService.getModelsForRole('deep_analysis', {
+      onlyProviders: ['gemini'],
+      maxCount: 5
+    }).catch(() => []);
+    if (!rankedGemini || rankedGemini.length === 0) {
+      rankedGemini = this.getGeminiModels().map(m => ({ provider: 'gemini', model: m, name: m }));
+    }
+
+    const startedAt = Date.now();
+    let lastError = null;
+
+    for (const entry of rankedGemini) {
+      const rem = timeoutMs - (Date.now() - startedAt);
+      if (rem < 5000) break;
+
+      const modelName = entry.model;
+      const callStart = Date.now();
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), Math.min(28000, rem));
+
+      try {
+        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`;
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': key
+          },
+          body: JSON.stringify({
+            contents: [{ role: 'user', parts }],
+            generationConfig: {
+              temperature: 0.15,
+              responseMimeType: 'application/json'
+            }
+          }),
+          signal: controller.signal
+        });
+        clearTimeout(timer);
+
+        if (!res.ok) {
+          const errText = await res.text();
+          const msg = `Gemini API error (${res.status}): ${errText.slice(0, 200)}`;
+          modelRegistryService.recordFailure('gemini', modelName, msg);
+          lastError = new Error(msg);
+          continue;
+        }
+
+        const payload = await res.json();
+        const rawText = (payload.candidates?.[0]?.content?.parts || [])
+          .map(p => p?.text || '')
+          .join('')
+          .trim();
+        const parsed = this._extractRawJsonObject(rawText);
+        if (parsed) {
+          modelRegistryService.recordSuccess('gemini', modelName, Date.now() - callStart);
+          return { parsed, model: modelName, provider: 'gemini' };
+        }
+        modelRegistryService.recordFailure('gemini', modelName, 'JSON inválido en análisis multimodal');
+      } catch (err) {
+        clearTimeout(timer);
+        modelRegistryService.recordFailure('gemini', modelName, err.message);
+        lastError = err;
+      }
+    }
+
+    throw lastError || new Error('No se pudo analizar visualmente el material con Gemini.');
+  }
+
+  /**
+   * ANALIZADOR MULTIMODAL DE MATERIAL DE APOYO VISUAL:
+   * - PDFs / Presentaciones e Imágenes: Gemini inspecciona diapositivas, diagramas, topologías, tablas y comandos CLI.
+   * - Enlaces de YouTube: Gemini mira el video directamente (fileData fileUri) o extrae subtítulos + metadatos como respaldo.
+   * - Enlaces Web o PDFs remotos (ej. Google Drive): descarga/inspecciona automáticamente sin inventar contenido.
+   */
+  async analyzeSupportMaterial({ fileBuffer = null, mimeType = null, fileName = null, url = null, userNote = '', meetingContext = {} } = {}) {
+    const cleanUrl = url ? String(url).trim() : '';
+    if (!fileBuffer && !cleanUrl) {
+      throw new Error('Debes adjuntar un archivo (PDF, imagen o texto) o pegar un enlace web / YouTube.');
+    }
+
+    const sessionCtxHint = [
+      meetingContext?.title ? `Sesión: "${meetingContext.title}"` : '',
+      meetingContext?.summary ? `Resumen: ${String(meetingContext.summary).slice(0, 350)}` : '',
+      userNote ? `Nota del usuario: ${userNote}` : ''
+    ].filter(Boolean).join('\n');
+
+    const buildVisualPrompt = (sourceDesc) => `Eres un Analista Técnico Multimodal de Élite en ProActur AI.
+Analiza VISUAL y TEXTUALMENTE el siguiente material de apoyo (${sourceDesc}) adjunto a una capacitación/sesión.
+${sessionCtxHint ? `\nCONTEXTO DE LA SESIÓN:\n${sessionCtxHint}\n` : ''}
+EXTRAE CON FIDELIDAD ABSOLUTA EN ESPAÑOL:
+1. "title": Título claro y descriptivo del material o presentación.
+2. "summary": Síntesis ejecutiva clara (2 a 4 oraciones) de lo que enseña o muestra el material.
+3. "visualInsights": Arreglo (máx 10 ítems) describiendo diagramas de arquitectura, flujos de red/señalización, topologías, diapositivas clave, capturas, pantallas o tablas visuales mostradas.
+4. "extractedContent": Texto estructurado detallado con TODOS los comandos CLI, parámetros técnicos, umbrales numéricos, protocolos, modelos de equipos, tablas y pasos clave visibles en las láminas/video/documento. NO resumas en exceso ni omitas datos técnicos críticos; cero invenciones.
+
+Devuelve ÚNICAMENTE JSON válido (sin markdown):
+{
+  "title": "Título del material",
+  "summary": "Resumen breve y preciso",
+  "visualInsights": ["Diagrama/Diapositiva 1: ..."],
+  "extractedContent": "Contenido técnico completo, comandos y parámetros extraídos"
+}`;
+
+    let kind = 'link';
+    let finalTitle = fileName || cleanUrl || 'Material de apoyo';
+    let finalMime = mimeType || null;
+    let finalSize = fileBuffer ? fileBuffer.length : 0;
+    let visualAnalyzed = false;
+    let analyzedBy = null;
+    let parsed = null;
+    let rawFallbackText = '';
+
+    const analyzeVisualBinary = async (buf, safeMime, label) => {
+      const prompt = buildVisualPrompt(`${safeMime}, "${label}"`);
+      const res = await this._callGeminiMultimodalJson([
+        { text: prompt },
+        { inlineData: { mimeType: safeMime, data: buf.toString('base64') } }
+      ], 40000);
+      return res;
+    };
+
+    const analyzeTextStructured = async (textPayload, label, useSearch = false) => {
+      const clipped = String(textPayload || '').slice(0, 36000);
+      rawFallbackText = clipped.slice(0, 14000);
+      const prompt = `${buildVisualPrompt(`texto/enlace "${label}"`)}\n\nCONTENIDO EXTRAÍDO DE LA FUENTE:\n"""\n${clipped}\n"""`;
+      const qRes = await this._runLongContextQuery(
+        prompt,
+        '',
+        prompt.slice(0, 24000),
+        { useGoogleSearch: useSearch, preferWebSearch: false, webSearchQuery: label, returnMeta: true, timeBudgetMs: 28000 }
+      );
+      return {
+        parsed: this._extractRawJsonObject(qRes?.answer || ''),
+        model: qRes?.model ? `${qRes.provider}:${qRes.model}` : null
+      };
+    };
+
+    if (fileBuffer && fileBuffer.length > 0) {
+      const lowerName = String(fileName || '').toLowerCase();
+      const isTextFile = (mimeType && (mimeType.startsWith('text/') || mimeType === 'application/json')) ||
+        /\.(txt|md|csv|json|log)$/i.test(lowerName);
+
+      if (isTextFile) {
+        kind = 'text';
+        finalMime = mimeType || 'text/plain';
+        const decoded = fileBuffer.toString('utf8');
+        const txtRes = await analyzeTextStructured(decoded, finalTitle, false);
+        parsed = txtRes.parsed;
+        analyzedBy = txtRes.model;
+      } else {
+        const isImage = (mimeType && mimeType.startsWith('image/')) || /\.(png|jpe?g|webp|gif)$/i.test(lowerName);
+        kind = isImage ? 'image' : 'pdf';
+        finalMime = mimeType || (isImage ? 'image/png' : 'application/pdf');
+        const visRes = await analyzeVisualBinary(fileBuffer, finalMime, finalTitle);
+        parsed = visRes?.parsed || null;
+        analyzedBy = visRes?.model ? `gemini:${visRes.model}` : null;
+        visualAnalyzed = Boolean(parsed);
+      }
+    } else if (cleanUrl) {
+      if (!this._isSafeExternalUrl(cleanUrl)) {
+        throw new Error('URL inválida o bloqueada por seguridad. Usa un enlace público http:// o https://.');
+      }
+
+      const ytId = this._extractYoutubeId(cleanUrl);
+      if (ytId) {
+        kind = 'youtube';
+        const canonicalYtUrl = `https://www.youtube.com/watch?v=${ytId}`;
+        let ytAuthor = '';
+
+        try {
+          const c = new AbortController();
+          const t = setTimeout(() => c.abort(), 4500);
+          const oeRes = await fetch(
+            `https://www.youtube.com/oembed?url=${encodeURIComponent(canonicalYtUrl)}&format=json`,
+            { signal: c.signal }
+          ).finally(() => clearTimeout(t));
+          if (oeRes.ok) {
+            const oe = await oeRes.json();
+            if (oe?.title) finalTitle = oe.title;
+            if (oe?.author_name) ytAuthor = oe.author_name;
+          }
+        } catch (_) {}
+
+        const ytPrompt = buildVisualPrompt(`Video de YouTube "${finalTitle}" (${canonicalYtUrl})`);
+        let ytVisRes = null;
+        try {
+          ytVisRes = await this._callGeminiMultimodalJson([
+            { text: ytPrompt },
+            { fileData: { fileUri: canonicalYtUrl, mimeType: 'video/mp4' } }
+          ], 42000);
+        } catch (_) {
+          try {
+            ytVisRes = await this._callGeminiMultimodalJson([
+              { text: ytPrompt },
+              { fileData: { fileUri: canonicalYtUrl } }
+            ], 34000);
+          } catch (__) {}
+        }
+
+        if (ytVisRes?.parsed) {
+          parsed = ytVisRes.parsed;
+          analyzedBy = `gemini:${ytVisRes.model}`;
+          visualAnalyzed = true;
+        } else {
+          // Respaldo con subtítulos públicos / HTML si el video restringe fileUri
+          let captionText = '';
+          let metaDesc = '';
+          try {
+            const c = new AbortController();
+            const t = setTimeout(() => c.abort(), 8000);
+            const htmlRes = await fetch(canonicalYtUrl, {
+              headers: { 'User-Agent': 'Mozilla/5.0 (compatible; ProActurAI/1.0)', 'Accept-Language': 'es,en;q=0.9' },
+              signal: c.signal
+            }).finally(() => clearTimeout(t));
+            if (htmlRes.ok) {
+              const html = await htmlRes.text();
+              const titleMatch = html.match(/<title>([^<]+)<\/title>/i);
+              if (titleMatch && finalTitle === cleanUrl) {
+                finalTitle = titleMatch[1].replace(/\s*-\s*YouTube\s*$/i, '').trim();
+              }
+              const descMatch = html.match(/"shortDescription":"((?:\\.|[^"\\])*)"/);
+              if (descMatch) {
+                try { metaDesc = JSON.parse(`"${descMatch[1]}"`); } catch (_) { metaDesc = descMatch[1]; }
+              }
+              const capMatch = html.match(/"captionTracks":\[(\{"baseUrl":"(?:\\.|[^"\\])+?".*?\})\]/);
+              if (capMatch) {
+                const urlMatch = capMatch[1].match(/"baseUrl":"([^"]+)"/);
+                if (urlMatch) {
+                  const capUrl = urlMatch[1].replace(/\\u0026/g, '&');
+                  const c2 = new AbortController();
+                  const t2 = setTimeout(() => c2.abort(), 6000);
+                  const capRes = await fetch(capUrl, { signal: c2.signal }).finally(() => clearTimeout(t2));
+                  if (capRes.ok) {
+                    const xml = await capRes.text();
+                    captionText = xml
+                      .replace(/<[^>]+>/g, ' ')
+                      .replace(/&amp;/g, '&')
+                      .replace(/&#39;/g, "'")
+                      .replace(/&quot;/g, '"')
+                      .replace(/\s+/g, ' ')
+                      .trim();
+                  }
+                }
+              }
+            }
+          } catch (_) {}
+
+          const combinedYt = [
+            `Video: ${finalTitle}${ytAuthor ? ` (Canal: ${ytAuthor})` : ''}`,
+            metaDesc ? `Descripción:\n${metaDesc}` : '',
+            captionText ? `Subtítulos extraídos:\n${captionText}` : ''
+          ].filter(Boolean).join('\n\n');
+
+          if (combinedYt.length < 40) {
+            throw new Error('No se pudo analizar ni extraer contenido del video de YouTube (puede ser privado o restringido).');
+          }
+          const txtRes = await analyzeTextStructured(combinedYt, finalTitle, true);
+          parsed = txtRes.parsed;
+          analyzedBy = txtRes.model;
+          visualAnalyzed = false;
+        }
+      } else {
+        // Enlace web o PDF/Imagen remoto (incluye enlaces compartidos de Google Drive)
+        const fetchUrl = this._normalizeRemoteDownloadUrl(cleanUrl);
+        const c = new AbortController();
+        const t = setTimeout(() => c.abort(), 12000);
+        const resp = await fetch(fetchUrl, {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (compatible; ProActurAI/1.0)',
+            'Accept': 'application/pdf,image/*,text/html,text/plain,*/*'
+          },
+          signal: c.signal
+        }).finally(() => clearTimeout(t));
+
+        if (!resp.ok) {
+          throw new Error(`El enlace respondió con estado HTTP ${resp.status}. Verifica que sea público.`);
+        }
+
+        const cType = (resp.headers.get('content-type') || '').toLowerCase();
+        const arrBuf = await resp.arrayBuffer();
+        const remoteBuf = Buffer.from(arrBuf);
+        finalSize = remoteBuf.length;
+
+        const isPdfMagic = remoteBuf.slice(0, 5).toString('utf8') === '%PDF-';
+        const isRemotePdf = cType.includes('application/pdf') || isPdfMagic || /\.pdf(?:\?|$)/i.test(cleanUrl);
+        const isRemoteImage = cType.startsWith('image/') || /\.(png|jpe?g|webp)(?:\?|$)/i.test(cleanUrl);
+
+        if (isRemotePdf || isRemoteImage) {
+          if (remoteBuf.length > 15 * 1024 * 1024) {
+            throw new Error('El PDF/imagen remoto supera los 15 MB permitidos para análisis directo.');
+          }
+          kind = isRemoteImage ? 'image' : 'pdf';
+          finalMime = isRemotePdf ? 'application/pdf' : (cType.split(';')[0] || 'image/png');
+          try {
+            const urlPathName = decodeURIComponent(new URL(cleanUrl).pathname.split('/').pop() || '');
+            if (urlPathName && !/^uc$/i.test(urlPathName)) finalTitle = urlPathName;
+          } catch (_) {}
+          const visRes = await analyzeVisualBinary(remoteBuf, finalMime, finalTitle);
+          parsed = visRes?.parsed || null;
+          analyzedBy = visRes?.model ? `gemini:${visRes.model}` : null;
+          visualAnalyzed = Boolean(parsed);
+        } else {
+          kind = 'link';
+          const htmlOrText = remoteBuf.toString('utf8');
+          const htmlTitle = htmlOrText.match(/<title[^>]*>([^<]+)<\/title>/i);
+          if (htmlTitle) finalTitle = htmlTitle[1].replace(/\s+/g, ' ').trim().slice(0, 120);
+          const cleanPageText = htmlOrText
+            .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+            .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+            .replace(/<noscript[\s\S]*?<\/noscript>/gi, ' ')
+            .replace(/<[^>]+>/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+          const txtRes = await analyzeTextStructured(
+            cleanPageText || `URL de referencia: ${cleanUrl}\n${sessionCtxHint}`,
+            finalTitle,
+            true
+          );
+          parsed = txtRes.parsed;
+          analyzedBy = txtRes.model;
+        }
+      }
+    }
+
+    await modelRegistryService.flushPendingWrites(1000);
+
+    const resolvedTitle = (parsed?.title && typeof parsed.title === 'string' && parsed.title.trim())
+      ? parsed.title.trim().slice(0, 140)
+      : String(finalTitle).slice(0, 140);
+
+    return {
+      id: `mat_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      kind,
+      title: resolvedTitle,
+      url: cleanUrl || null,
+      mimeType: finalMime,
+      sizeBytes: finalSize,
+      addedAt: new Date().toISOString(),
+      visualAnalyzed: Boolean(visualAnalyzed),
+      analyzedBy,
+      summary: (parsed?.summary && typeof parsed.summary === 'string')
+        ? parsed.summary.trim().slice(0, 1200)
+        : (rawFallbackText ? rawFallbackText.slice(0, 500) : 'Material de apoyo indexado para consulta IA.'),
+      visualInsights: Array.isArray(parsed?.visualInsights)
+        ? parsed.visualInsights.filter(Boolean).map(v => String(v).trim()).slice(0, 12)
+        : [],
+      extractedContent: (parsed?.extractedContent && typeof parsed.extractedContent === 'string')
+        ? parsed.extractedContent.trim().slice(0, 22000)
+        : rawFallbackText.slice(0, 22000)
+    };
+  }
+
   _extractRawJsonObject(rawText) {
     if (!rawText || typeof rawText !== 'string') return null;
     const stripped = rawText
@@ -1699,6 +2176,7 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown):
     let finalAdvice = Array.isArray(pass12Result.proactiveAdvice) ? [...pass12Result.proactiveAdvice] : [];
 
     // Pasada 3: Auditoría forense + verificación web de términos técnicos/entidades
+    const materialsCtx = this._formatSupportMaterialsContext(meeting.supportMaterials || [], 25000);
     const buildPass3Prompt = (maxChars) => {
       const scopedTranscript = workingTranscript.length > maxChars
         ? this.buildSmartTranscriptContext(
@@ -1709,7 +2187,7 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown):
         : workingTranscript;
 
       return `Eres el Auditor Forense Senior de ProActur AI (Pasada 3 — Máxima Exigencia y Verificación Web).
-Tu misión es revisar una grabación (que pudo provenir de versiones previas de Whisper con errores fonéticos o bucles) y verificar la minuta contra la transcripción real y fuentes web reales cuando aplique.
+Tu misión es revisar una grabación (que pudo provenir de versiones previas de Whisper con errores fonéticos o bucles) y verificar la minuta contra la transcripción real, el material visual adjunto y fuentes web reales cuando aplique.
 
 TÍTULO ACTUAL: ${finalTitle}
 ${userNotes ? `NOTAS MANUALES DEL USUARIO:\n${userNotes}\n` : ''}
@@ -1718,7 +2196,7 @@ MINUTA CONSOLIDADA DE PASADAS 1 Y 2:
 - Temas clave: ${JSON.stringify(finalTopics)}
 - Decisiones: ${JSON.stringify(finalDecisions)}
 - Tareas: ${JSON.stringify(finalActions)}
-
+${materialsCtx ? `\nMATERIAL DE APOYO VISUAL ADJUNTO (PDFs / Diapositivas / Videos):\n${materialsCtx}\n` : ''}
 TRANSCRIPCIÓN SANEADA (${workingTranscript.length} caracteres):
 """
 ${scopedTranscript}
@@ -1852,6 +2330,13 @@ Responde ÚNICAMENTE con un objeto JSON válido (sin markdown):
       actionItems: finalActions,
       proactiveAdvice: finalAdvice,
       transcript: workingTranscript,
+      sessionType: this.classifySessionType({
+        ...meeting,
+        title: finalTitle,
+        summary: finalSummary,
+        keyTopics: finalTopics,
+        transcript: workingTranscript
+      }),
       tags: nextTags,
       qualityAudit: {
         ...(meeting.qualityAudit || {}),
@@ -2021,10 +2506,14 @@ Responde ÚNICAMENTE con un objeto JSON válido (sin markdown):
       const metaText = this.normalizeCompareKey([
         m.title,
         m.summary,
+        m.sessionType,
         ...(Array.isArray(m.keyTopics) ? m.keyTopics : []),
         ...(Array.isArray(m.keyDecisions) ? m.keyDecisions : []),
         ...(Array.isArray(m.actionItems) ? m.actionItems.map(a => `${a.task || ''} ${a.assignee || ''}`) : []),
-        ...(Array.isArray(m.tags) ? m.tags : [])
+        ...(Array.isArray(m.tags) ? m.tags : []),
+        ...(Array.isArray(m.supportMaterials)
+          ? m.supportMaterials.map(sm => `${sm.title || ''} ${sm.summary || ''} ${(sm.visualInsights || []).join(' ')} ${(sm.extractedContent || '').slice(0, 4000)}`)
+          : [])
       ].filter(Boolean).join(' '));
       const transcriptNorm = cleanTranscript ? this.normalizeCompareKey(cleanTranscript) : '';
 
@@ -2216,10 +2705,14 @@ Responde ÚNICAMENTE con un objeto JSON válido (sin markdown):
       const advice = Array.isArray(m.proactiveAdvice) && m.proactiveAdvice.length > 0
         ? m.proactiveAdvice.map(a => `  • ${a}`).join('\n')
         : '';
+      const materialsBlock = this._formatSupportMaterialsContext(
+        m.supportMaterials || [],
+        maxTotalTranscriptChars >= 100000 ? 8000 : 2000
+      );
 
       return [
         `=== REUNIÓN #${idx + 1}: "${m.title || 'Sin título'}" ===`,
-        `Fecha: ${r.dateInfo.formatted}`,
+        `Fecha: ${r.dateInfo.formatted}${m.sessionType ? ` | Tipo: ${m.sessionType}` : ''}`,
         topics ? `Temas clave: ${topics}` : null,
         `Resumen ejecutivo: ${m.summary || 'No disponible'}`,
         decisions ? `Decisiones y acuerdos:\n${decisions}` : null,
@@ -2227,7 +2720,8 @@ Responde ÚNICAMENTE con un objeto JSON válido (sin markdown):
         advice ? `Alertas / consejos:\n${advice}` : null,
         injectedTranscript
           ? `TRANSCRIPCIÓN DETALLADA (${r.cleanTranscript.length} caracteres totales${injectedTranscript.length < r.cleanTranscript.length ? `, mostrando ${injectedTranscript.length} más relevantes` : ', COMPLETA'}):\n"""\n${injectedTranscript}\n"""`
-          : (r.cleanTranscript.length > 0 ? `(Transcripción archivada de ${r.cleanTranscript.length} chars; no seleccionada por presupuesto)` : `(Sin transcripción textual registrada)`)
+          : (r.cleanTranscript.length > 0 ? `(Transcripción archivada de ${r.cleanTranscript.length} chars; no seleccionada por presupuesto)` : `(Sin transcripción textual registrada)`),
+        materialsBlock ? `MATERIAL DE APOYO VISUAL ADJUNTO:\n${materialsBlock}` : null
       ].filter(Boolean).join('\n');
     }).join('\n\n');
 
@@ -2267,7 +2761,7 @@ CONSULTA ACTUAL DE CÉSAR:
 
 ESTÁNDAR OBLIGATORIO DE EXCELENCIA (PRIMER NIVEL MUNDIAL):
 1. LECTURA EXHAUSTIVA DE TRANSCRIPCIONES: Analiza en profundidad las TRANSCRIPCIONES REALES palabra por palabra, no solo el resumen. Rescata cifras exactas, nombres, requisitos, condiciones técnicas, plazos, matices, advertencias y acuerdos que se mencionaron en las sesiones. Las transcripciones pueden estar en inglés u otro idioma, o contener ruido del reconocimiento de voz (frases inconexas o repetidas): compréndelas en su idioma original, ignora el ruido, traduce las citas relevantes y responde SIEMPRE en español.
-2. TRAZABILIDAD EXACTA: Cita SIEMPRE el título y fecha de cada reunión o libreta de donde obtuviste cada dato. Si un mismo tema se trató en varios días, intégralo cronológicamente indicando qué se dijo en cada jornada.
+2. TRAZABILIDAD EXACTA: Cita SIEMPRE el título y fecha de cada reunión o libreta (y `[Material de apoyo: Título]` si usas diapositivas/PDF/video adjunto) de donde obtuviste cada dato. Si un mismo tema se trató en varios días, intégralo cronológicamente indicando qué se dijo en cada jornada.
 3. CERO ALUCINACIONES Y CERO PREMISAS FALSAS O COMBINADAS: Si un dato, cifra, cita o confirmación NO aparece en las transcripciones ni notas, decláralo con total honestidad. PROHIBIDO inventar citas ("En la reunión se dijo...") y PROHIBIDO validar o inventar flujos híbridos para complacer una pregunta que mezcla protocolos distintos (ej. si preguntan por señalización SIP "antes" del multicast IPTV, aclara desde la primera línea que SIP corresponde a VoIP/telefonía y el video multicast IPTV usa IGMP/IGMPv2, nunca SIP INVITE / 180 Ringing).
 4. DECODIFICACIÓN TRANSPARENTE DE AUDIO ASR ANTIGUO: Si una grabación previa tiene errores fonéticos evidentes en contexto técnico (ej. "118 ringings"→"180 Ringing", "RTD/RTD-PP"→"RTP/RTCP", "IGF link"→"IGMP Leave", "PicoLT"→"OLT", "Fasting/bus"→"Fast Leave"), NO descartes la grabación como "no usable"; rescata TODOS los procedimientos, umbrales y advertencias reales presentes e indica con honestidad `(reconstruido de audio ASR)` cuando aclares un término deformado.
 5. APOYO CON BÚSQUEDA EN INTERNET (GOOGLE SEARCH): Si la consulta involucra dudas técnicas, normativa, especificaciones de software/hardware, conceptos de capacitación/certificación, preguntas de examen o información que no quedó 100% detallada en la transcripción (o tiene posibles errores fonéticos de audio), USA BÚSQUEDA WEB en tiempo real para verificar, complementar y garantizar una respuesta 100% exacta y actualizada.
@@ -2391,6 +2885,7 @@ ESTÁNDAR OBLIGATORIO DE EXCELENCIA (PRIMER NIVEL MUNDIAL):
     proactiveAdvice = [],
     userNotes = '',
     transcript = '',
+    supportMaterials = [],
     relatedMeetingsContext = '',
     history = [],
     maxTranscriptChars = 55000
@@ -2408,6 +2903,10 @@ ESTÁNDAR OBLIGATORIO DE EXCELENCIA (PRIMER NIVEL MUNDIAL):
     const adviceStr = cleanAdvice.map(a => `- ${a}`).join('\n');
     const cleanSessionTranscript = this.collapseWhisperLoops(this.normalizeDomainTerminology((transcript || '').trim()));
     const transcriptContext = this.buildSmartTranscriptContext(cleanSessionTranscript, question, maxTranscriptChars);
+    const materialsContext = this._formatSupportMaterialsContext(
+      supportMaterials,
+      maxTranscriptChars >= 100000 ? 45000 : 12000
+    );
     const recentHistory = (Array.isArray(history) ? history : [])
       .slice(-6)
       .map(h => `${h.role === 'user' ? 'Usuario' : 'Copiloto'}: ${h.text}`)
@@ -2435,16 +2934,16 @@ ${userNotes ? `- NOTAS DEL USUARIO:\n${userNotes}\n` : ''}
 """
 ${transcriptContext}
 """
-${relatedMeetingsContext ? `\nOTRAS GRABACIONES RELACIONADAS DEL HISTORIAL (úsalas si el tema consultado no se vio en la sesión actual; cita siempre título y fecha exactos):\n${relatedMeetingsContext}\n` : ''}
+${materialsContext ? `\nMATERIAL DE APOYO VISUAL ADJUNTO DE ESTA SESIÓN (PDFs, diapositivas, videos de YouTube y enlaces analizados por IA):\n"""\n${materialsContext}\n"""\n` : ''}${relatedMeetingsContext ? `\nOTRAS GRABACIONES RELACIONADAS DEL HISTORIAL (úsalas si el tema consultado no se vio en la sesión actual; cita siempre título y fecha exactos):\n${relatedMeetingsContext}\n` : ''}
 ${recentHistory ? `HISTORIAL RECIENTE:\n${recentHistory}\n` : ''}PREGUNTA DEL USUARIO:
 "${question}"
 
 INSTRUCCIONES:
 1. Responde directo, claro y SIEMPRE en español (si la transcripción está en inglés u otro idioma, tradúcela y cita con fidelidad).
-2. CERO INVENCIONES Y CERO PREMISAS FALSAS: Si un dato no aparece en esta sesión, dilo con honestidad. PROHIBIDO aceptar premisas técnicas mezcladas o erróneas para complacer la pregunta (ej. jamás inventes que un STB de IPTV multicast hace "SIP REGISTER / INVITE / 180 Ringing" antes de IGMP; separa ambos protocolos desde la primera línea).
-3. DECODIFICACIÓN TRANSPARENTE DE AUDIO ASR ANTIGUO: Si la transcripción proviene de una grabación previa con ruido fonético (ej. "118 ringings"→"180 Ringing", "RTD/RTD-PP"→"RTP/RTCP", "IGF link"→"IGMP Leave", "PicoLT"→"OLT", "Fasting/bus"→"Fast Leave"), NO te rindas diciendo que "no es usable": extrae TODOS los procedimientos, umbrales y advertencias reales presentes (ej. Fast Leave, General/Specific Query, aislamiento paso a paso, NAT/ALG, P2P en OLT, códecs, potencia óptica) aclarando con \`(ASR)\` cualquier término reconstruido.
+2. CERO INVENCIONES Y CERO PREMISAS FALSAS: Si un dato no aparece en esta sesión ni en el material visual adjunto, dilo con honestidad. PROHIBIDO aceptar premisas técnicas mezcladas o erróneas para complacer la pregunta (ej. jamás inventes que un STB de IPTV multicast hace "SIP REGISTER / INVITE / 180 Ringing" antes de IGMP; separa ambos protocolos desde la primera línea).
+3. DECODIFICACIÓN TRANSPARENTE DE AUDIO ASR ANTIGUO: Si la transcripción proviene de una grabación previa con ruido fonético (ej. "118 ringings"→"180 Ringing", "RTD/RTD-PP"→"RTP/RTCP", "IGF link"→"IGMP Leave", "PicoLT"→"OLT", "Fasting/bus"→"Fast Leave"), NO te rindas diciendo que "no es usable": extrae TODOS los procedimientos, umbrales y advertencias reales presentes aclarando con \`(ASR)\` cualquier término reconstruido, y contrástalos con el material visual adjunto (PDFs/diapositivas/videos) citando `[Material de apoyo: Título]`.
 4. CRUCE CON OTRAS SESIONES: Si se incluye el bloque OTRAS GRABACIONES RELACIONADAS porque el tema sí se vio en otra reunión del historial, indícalo al inicio ("Esto no se vio en esta sesión, pero sí consta en [Título] ([Fecha]):") y responde con base en esos pasajes.
-5. VERIFICACIÓN TÉCNICA Y FORMATO: Verifica técnicamente (y con búsqueda web cuando esté disponible) cualquier detalle incompleto o de examen. En preguntas de opción múltiple abre con **Respuesta correcta: [Letra]. [Texto]** y explica por qué las demás opciones son incorrectas. Distingue siempre entre **Según la transcripción** y **Verificación técnica oficial**.
+5. VERIFICACIÓN TÉCNICA Y FORMATO: Verifica técnicamente (y con búsqueda web cuando esté disponible) cualquier detalle incompleto o de examen. En preguntas de opción múltiple abre con **Respuesta correcta: [Letra]. [Texto]** y explica por qué las demás opciones son incorrectas. Distingue siempre entre **Según la transcripción / material adjunto** y **Verificación técnica oficial**.
 `;
   }
 
@@ -2696,11 +3195,13 @@ INSTRUCCIONES:
         const excerpt = r.cleanTranscript
           ? this.buildSmartTranscriptContext(r.cleanTranscript, question, maxPerMeeting)
           : '';
+        const matCtx = this._formatSupportMaterialsContext(m.supportMaterials || [], Math.floor(maxPerMeeting * 0.45));
         return [
           `--- OTRA SESIÓN: "${m.title || 'Reunión'}" | Fecha: ${r.dateInfo.formatted} ---`,
           m.summary ? `Resumen: ${m.summary}` : '',
           decisions ? `Decisiones: ${decisions}` : '',
-          excerpt ? `Transcripción relevante:\n${excerpt}` : ''
+          excerpt ? `Transcripción relevante:\n${excerpt}` : '',
+          matCtx ? `Material visual adjunto:\n${matCtx}` : ''
         ].filter(Boolean).join('\n');
       }).join('\n\n');
     };
@@ -2716,6 +3217,7 @@ INSTRUCCIONES:
       actionItems: meeting.actionItems || [],
       proactiveAdvice: meeting.proactiveAdvice || [],
       transcript: meeting.transcript || 'Transcripción no disponible',
+      supportMaterials: Array.isArray(meeting.supportMaterials) ? meeting.supportMaterials : [],
       history: Array.isArray(history) ? history : []
     };
 
@@ -2825,14 +3327,36 @@ ${contextText}`;
 
     const sessionsContext = sorted.map((m, idx) => {
       const date = m.createdAt ? new Date(m.createdAt).toLocaleDateString('es-ES') : `Sesión ${idx + 1}`;
+      const cleanTx = this.collapseWhisperLoops(this.normalizeDomainTerminology(m.transcript || ''));
+      const matBlock = this._formatSupportMaterialsContext(m.supportMaterials || [], 2500);
       return `--- JORNADA / SESIÓN ${idx + 1} (${date}) ---
 Título registrado: ${m.title}
 Resumen: ${m.summary || 'Sin resumen'}
 Temas tratados: ${(m.keyTopics || []).join(', ')}
 Decisiones acordadas: ${(m.keyDecisions || []).join(' | ')}
 Tareas asignadas: ${(m.actionItems || []).map(t => `${t.task} [${t.assignee || 'Por asignar'}, ${t.deadline || 'Pendiente'}]`).join('; ')}
-Transcripción/Notas: ${(m.transcript || '').substring(0, 2000)}`;
+Transcripción/Notas: ${cleanTx.substring(0, 6000)}${matBlock ? `\nMaterial de apoyo adjunto:\n${matBlock}` : ''}`;
     }).join('\n\n');
+
+    // Conservar TODAS las transcripciones limpias y los materiales visuales de cada jornada en la Minuta Maestra
+    const mergedTranscriptParts = sorted.map((m, idx) => {
+      const date = m.createdAt ? new Date(m.createdAt).toLocaleDateString('es-ES') : `Sesión ${idx + 1}`;
+      const cleanTx = this.collapseWhisperLoops(this.normalizeDomainTerminology((m.transcript || '').trim()));
+      return `=== JORNADA ${idx + 1}: ${m.title || 'Sesión'} (${date}) ===\n\n${cleanTx || m.summary || 'Sin transcripción registrada.'}`;
+    });
+    const fullMergedTranscript = mergedTranscriptParts.join('\n\n').slice(0, 220000);
+
+    const mergedMaterials = [];
+    const seenMatKeys = new Set();
+    for (const m of sorted) {
+      for (const mat of (Array.isArray(m.supportMaterials) ? m.supportMaterials : [])) {
+        if (!mat) continue;
+        const k = mat.id || `${mat.kind || ''}:${mat.url || mat.title || ''}`;
+        if (seenMatKeys.has(k)) continue;
+        seenMatKeys.add(k);
+        mergedMaterials.push(mat);
+      }
+    }
 
     const prompt = `Eres ProActur AI, consultor de inteligencia ejecutiva de clase mundial.
 Tu tarea es FUSIONAR Y SINTETIZAR una serie de ${sorted.length} sesiones de trabajo (por ejemplo: jornadas de una capacitación de varios días, módulos formativos o etapas de un proyecto) en una sola MINUTA MAESTRA INTEGRAL Y CONSOLIDADA.
@@ -2938,8 +3462,19 @@ Devuelve ÚNICAMENTE un objeto JSON válido (sin markdown) con esta estructura e
       };
     }
 
+    const sessionType = this.classifySessionType({
+      title: directive || mergedResult.title,
+      summary: mergedResult.summary,
+      keyTopics: mergedResult.keyTopics,
+      transcript: fullMergedTranscript,
+      source: 'merged-series'
+    });
+
     return {
       ...mergedResult,
+      transcript: fullMergedTranscript || mergedResult.transcript || '',
+      ...(mergedMaterials.length > 0 ? { supportMaterials: mergedMaterials.slice(0, 12) } : {}),
+      sessionType,
       isMergedSeries: true,
       mergedSessionCount: sorted.length,
       mergedFromIds: sorted.map(m => m.id),

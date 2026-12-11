@@ -26,6 +26,38 @@ class StorageService {
     }
   }
 
+  packNotionSyncWithMeta(m = {}) {
+    const baseNotion = (m.notionSync && typeof m.notionSync === 'object') ? { ...m.notionSync } : {};
+    delete baseNotion._meta;
+
+    const meta = {};
+    if (m.sessionType) meta.sessionType = m.sessionType;
+    if (m.qualityAudit && typeof m.qualityAudit === 'object') meta.qualityAudit = m.qualityAudit;
+    if (Array.isArray(m.supportMaterials) && m.supportMaterials.length > 0) meta.supportMaterials = m.supportMaterials;
+    if (m.isMergedSeries) meta.isMergedSeries = Boolean(m.isMergedSeries);
+    if (m.mergedSessionCount !== undefined && m.mergedSessionCount !== null) meta.mergedSessionCount = m.mergedSessionCount;
+    if (Array.isArray(m.mergedFromIds) && m.mergedFromIds.length > 0) meta.mergedFromIds = m.mergedFromIds;
+    if (Array.isArray(m.mergedSessionTitles) && m.mergedSessionTitles.length > 0) meta.mergedSessionTitles = m.mergedSessionTitles;
+
+    if (Object.keys(meta).length > 0) {
+      return { ...baseNotion, _meta: meta };
+    }
+    if (Object.keys(baseNotion).length > 0) {
+      return baseNotion;
+    }
+    return null;
+  }
+
+  unpackNotionSyncAndMeta(rawNotionSync) {
+    if (!rawNotionSync || typeof rawNotionSync !== 'object') {
+      return { notionSync: null, meta: {} };
+    }
+    const { _meta, ...rest } = rawNotionSync;
+    const notionSync = Object.keys(rest).length > 0 ? rest : null;
+    const meta = (_meta && typeof _meta === 'object') ? _meta : {};
+    return { notionSync, meta };
+  }
+
   // Mapear de formato JS (camelCase) a Supabase (snake_case)
   toSupabaseRow(m) {
     return {
@@ -40,7 +72,7 @@ class StorageService {
       tags: m.tags || [],
       source: m.source || 'audio',
       audio_size: m.audioSize || 0,
-      notion_sync: m.notionSync || null,
+      notion_sync: this.packNotionSyncWithMeta(m),
       created_at: m.createdAt || new Date().toISOString()
     };
   }
@@ -48,6 +80,7 @@ class StorageService {
   // Mapear de Supabase (snake_case) a formato JS (camelCase)
   fromSupabaseRow(row) {
     if (!row) return null;
+    const { notionSync, meta } = this.unpackNotionSyncAndMeta(row.notion_sync);
     return {
       id: row.id,
       title: row.title,
@@ -60,7 +93,14 @@ class StorageService {
       tags: row.tags || [],
       source: row.source || 'audio',
       audioSize: row.audio_size || 0,
-      notionSync: row.notion_sync || null,
+      notionSync,
+      sessionType: meta.sessionType || null,
+      qualityAudit: meta.qualityAudit || null,
+      supportMaterials: Array.isArray(meta.supportMaterials) ? meta.supportMaterials : [],
+      ...(meta.isMergedSeries ? { isMergedSeries: true } : {}),
+      ...(meta.mergedSessionCount !== undefined ? { mergedSessionCount: meta.mergedSessionCount } : {}),
+      ...(Array.isArray(meta.mergedFromIds) ? { mergedFromIds: meta.mergedFromIds } : {}),
+      ...(Array.isArray(meta.mergedSessionTitles) ? { mergedSessionTitles: meta.mergedSessionTitles } : {}),
       createdAt: row.created_at,
       updatedAt: row.updated_at
     };
@@ -208,12 +248,26 @@ class StorageService {
         if (updates.proactiveAdvice !== undefined) updatePayload.proactive_advice = updates.proactiveAdvice;
         if (updates.transcript !== undefined) updatePayload.transcript = updates.transcript;
         if (updates.tags !== undefined) updatePayload.tags = updates.tags;
-        if (updates.notionSync !== undefined) updatePayload.notion_sync = updates.notionSync;
+        if (updates.notionSync !== undefined ||
+            updates.sessionType !== undefined ||
+            updates.qualityAudit !== undefined ||
+            updates.supportMaterials !== undefined ||
+            updates.isMergedSeries !== undefined ||
+            updates.mergedSessionCount !== undefined ||
+            updates.mergedFromIds !== undefined ||
+            updates.mergedSessionTitles !== undefined) {
+          updatePayload.notion_sync = this.packNotionSyncWithMeta(merged);
+        }
 
-        await supabase
-          .from('meetings')
-          .update(updatePayload)
-          .eq('id', id);
+        if (Object.keys(updatePayload).length > 0) {
+          const { error } = await supabase
+            .from('meetings')
+            .update(updatePayload)
+            .eq('id', id);
+          if (error) {
+            console.warn('[Storage] Error actualizando reunión en Supabase:', error.message);
+          }
+        }
       } catch (err) {
         console.warn('[Storage] Error actualizando reunión en Supabase:', err.message);
       }

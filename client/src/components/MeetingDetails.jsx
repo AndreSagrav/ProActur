@@ -3,7 +3,7 @@ import {
   CheckSquare, Square, ExternalLink, Share2, CheckCircle2,
   AlertTriangle, ChevronDown, ChevronUp, Calendar, User, Clock,
   Lightbulb, Target, FileText, Loader2, Trash2, BookOpen, CalendarPlus,
-  Copy, Check, Volume2, Brain, Send, Sparkles, MessageSquare, CornerDownLeft, GitMerge, Search, Globe, ShieldCheck, X
+  Copy, Check, Volume2, Brain, Send, Sparkles, MessageSquare, CornerDownLeft, GitMerge, Search, Globe, ShieldCheck, X, Upload, Play
 } from 'lucide-react';
 import MarkdownText from './MarkdownText';
 
@@ -64,12 +64,59 @@ function dedupeActionItems(items = []) {
   return out;
 }
 
+const SESSION_CATEGORIES = [
+  { id: 'capacitacion', emoji: '🎓', label: 'Capacitación', badgeClass: 'bg-cyan-500/15 border-cyan-500/30 text-cyan-200', isLearning: true },
+  { id: 'certificacion', emoji: '🏅', label: 'Certificación', badgeClass: 'bg-amber-500/15 border-amber-500/30 text-amber-200', isLearning: true },
+  { id: 'curso', emoji: '📚', label: 'Curso / Seminario', badgeClass: 'bg-violet-500/15 border-violet-500/30 text-violet-200', isLearning: true },
+  { id: 'taller', emoji: '🛠️', label: 'Taller Técnico', badgeClass: 'bg-emerald-500/15 border-emerald-500/30 text-emerald-200', isLearning: true },
+  { id: 'reunion', emoji: '💼', label: 'Reunión', badgeClass: 'bg-slate-800/80 border-slate-700/70 text-slate-300', isLearning: false }
+];
+
+function detectSessionCategory(meeting = {}) {
+  if (meeting?.sessionType) {
+    const found = SESSION_CATEGORIES.find(c => c.id === meeting.sessionType);
+    if (found) return found;
+  }
+  const text = [
+    meeting?.title || '',
+    meeting?.summary || '',
+    Array.isArray(meeting?.keyTopics) ? meeting.keyTopics.join(' ') : '',
+    Array.isArray(meeting?.tags) ? meeting.tags.join(' ') : '',
+    String(meeting?.transcript || '').slice(0, 3500)
+  ].join(' ');
+
+  if (/\b(?:certificaci[oó]n|certification|examen|exam|bcia|hcna|hcia|ccna|simulacro|cuestionario\s+de\s+aprobaci[oó]n)\b/i.test(text)) {
+    return SESSION_CATEGORIES[1];
+  }
+  if (meeting?.source === 'merged-series' || /\b(?:capacitaci[oó]n|training|troubleshooting|diccionario|instructor|diapositiva|slides?|ppt|m[oó]dulo|jornada|webinar|q&a|chat\s*box)\b/i.test(text)) {
+    return SESSION_CATEGORIES[0];
+  }
+  if (/\b(?:curso|seminario|clase|lecci[oó]n|cap[ií]tulo|chapter|temario|course|seminar)\b/i.test(text)) {
+    return SESSION_CATEGORIES[2];
+  }
+  if (/\b(?:taller|laboratorio|workshop|pr[aá]ctica\s+guiada)\b/i.test(text)) {
+    return SESSION_CATEGORIES[3];
+  }
+  return SESSION_CATEGORIES[4];
+}
+
 export default function MeetingDetails({ meeting, onUpdateMeeting, onReplaceMeeting, onDeleteMeeting, onScheduleFollowUp, onCreateNote }) {
+  const sessionCategory = detectSessionCategory(meeting);
+  const supportMaterials = Array.isArray(meeting.supportMaterials) ? meeting.supportMaterials : [];
   const [syncingNotion, setSyncingNotion] = useState(false);
   const [syncStatus, setSyncStatus] = useState(null);
   const [reauditing, setReauditing] = useState(false);
   const [reauditReport, setReauditReport] = useState(() => meeting?.qualityAudit?.tripleVerified ? meeting.qualityAudit : null);
   const [reauditError, setReauditError] = useState(null);
+  const [editingCategory, setEditingCategory] = useState(false);
+  const [showMaterialPanel, setShowMaterialPanel] = useState(
+    () => Boolean(detectSessionCategory(meeting).isLearning || (Array.isArray(meeting.supportMaterials) && meeting.supportMaterials.length > 0))
+  );
+  const [uploadingMaterial, setUploadingMaterial] = useState(false);
+  const [materialUrlInput, setMaterialUrlInput] = useState('');
+  const [materialError, setMaterialError] = useState(null);
+  const [expandedMaterialId, setExpandedMaterialId] = useState(null);
+  const fileInputRef = useRef(null);
   const [showTranscript, setShowTranscript] = useState(false);
   const [mobileSection, setMobileSection] = useState('summary'); // 'summary' | 'tasks' | 'transcript' | 'ask'
   const [transcriptQuery, setTranscriptQuery] = useState('');
@@ -177,11 +224,94 @@ export default function MeetingDetails({ meeting, onUpdateMeeting, onReplaceMeet
     }
   };
 
+  const handleCategoryChange = (nextType) => {
+    setEditingCategory(false);
+    if (nextType !== 'reunion') setShowMaterialPanel(true);
+    if (onUpdateMeeting && meeting?.id) {
+      onUpdateMeeting(meeting.id, { sessionType: nextType });
+    }
+  };
+
+  const handleMaterialFilesSelected = async (e) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (files.length === 0 || !meeting?.id || uploadingMaterial) return;
+
+    setUploadingMaterial(true);
+    setMaterialError(null);
+    try {
+      for (const file of files) {
+        if (file.size > 4.2 * 1024 * 1024) {
+          throw new Error(`"${file.name}" supera 4.2 MB para carga directa. Súbelo a Google Drive público o pega el enlace abajo para analizarlo hasta 15 MB.`);
+        }
+        const formData = new FormData();
+        formData.append('file', file);
+        const res = await fetch(`${API}/api/meetings/${meeting.id}/materials`, {
+          method: 'POST',
+          body: formData
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        if (data.meeting) onReplaceMeeting?.(data.meeting);
+        if (data.material?.id) setExpandedMaterialId(data.material.id);
+      }
+    } catch (err) {
+      setMaterialError(err.message || 'No se pudo procesar el archivo adjunto.');
+    } finally {
+      setUploadingMaterial(false);
+    }
+  };
+
+  const handleAddMaterialUrl = async (e) => {
+    e.preventDefault();
+    const cleanUrl = materialUrlInput.trim();
+    if (!cleanUrl || !meeting?.id || uploadingMaterial) return;
+
+    setUploadingMaterial(true);
+    setMaterialError(null);
+    try {
+      const res = await fetch(`${API}/api/meetings/${meeting.id}/materials`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: cleanUrl })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      setMaterialUrlInput('');
+      if (data.meeting) onReplaceMeeting?.(data.meeting);
+      if (data.material?.id) setExpandedMaterialId(data.material.id);
+    } catch (err) {
+      setMaterialError(err.message || 'No se pudo analizar el enlace o video.');
+    } finally {
+      setUploadingMaterial(false);
+    }
+  };
+
+  const handleDeleteMaterial = async (materialId) => {
+    if (!meeting?.id || !materialId) return;
+    setMaterialError(null);
+    try {
+      const res = await fetch(`${API}/api/meetings/${meeting.id}/materials/${materialId}`, {
+        method: 'DELETE'
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      if (data.meeting) onReplaceMeeting?.(data.meeting);
+    } catch (err) {
+      setMaterialError(err.message || 'No se pudo eliminar el material.');
+    }
+  };
+
   useEffect(() => {
     setActionItems(dedupeActionItems(meeting.actionItems || []));
     setSyncStatus(null);
     setReauditError(null);
     setReauditReport(meeting?.qualityAudit?.tripleVerified ? meeting.qualityAudit : null);
+    setEditingCategory(false);
+    setMaterialError(null);
+    setMaterialUrlInput('');
+    setExpandedMaterialId(null);
+    setShowMaterialPanel(Boolean(detectSessionCategory(meeting).isLearning || (Array.isArray(meeting.supportMaterials) && meeting.supportMaterials.length > 0)));
     setShowAllDecisions(false);
     setShowAllAdvice(false);
     setShowAllTasks(false);
@@ -283,7 +413,37 @@ export default function MeetingDetails({ meeting, onUpdateMeeting, onReplaceMeet
               ✓ Verificada (3 Pasadas)
             </span>
           )}
+
+          <button
+            type="button"
+            onClick={() => setEditingCategory(v => !v)}
+            className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-xl border font-bold text-[11px] shadow-sm transition-all hover:brightness-110 ${sessionCategory.badgeClass}`}
+            title="Tipo de sesión detectado por IA (clic para cambiar)"
+          >
+            <span>{sessionCategory.emoji}</span>
+            <span>{sessionCategory.label}</span>
+          </button>
         </div>
+
+        {editingCategory && (
+          <div className="flex flex-wrap items-center gap-1.5 pt-1">
+            <span className="text-[11px] text-slate-400 font-semibold mr-1">Clasificar sesión como:</span>
+            {SESSION_CATEGORIES.map(cat => (
+              <button
+                key={cat.id}
+                type="button"
+                onClick={() => handleCategoryChange(cat.id)}
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-all ${
+                  sessionCategory.id === cat.id
+                    ? 'bg-indigo-600 text-white border-indigo-400'
+                    : 'bg-slate-800/80 text-slate-300 border-slate-700 hover:bg-slate-700'
+                }`}
+              >
+                {cat.emoji} {cat.label}
+              </button>
+            ))}
+          </div>
+        )}
 
         {/* Barra de Acciones Ejecutivas con Espacio Holgado y Cero Desborde */}
         <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -345,6 +505,21 @@ export default function MeetingDetails({ meeting, onUpdateMeeting, onReplaceMeet
                   ? 'Re-verificar (3ª Pasada)'
                   : 'Verificar (3ª Pasada)'}
             </span>
+          </button>
+
+          {/* Botón de Material Visual / PDFs / YouTube */}
+          <button
+            type="button"
+            onClick={() => setShowMaterialPanel(v => !v)}
+            className={`flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold border transition-all shadow-sm active:scale-95 ${
+              showMaterialPanel || supportMaterials.length > 0
+                ? 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 border-amber-500/30'
+                : 'bg-slate-800/80 hover:bg-slate-700/80 text-slate-200 border-slate-700'
+            }`}
+            title="Adjuntar PDFs de diapositivas, imágenes o videos de YouTube para análisis visual"
+          >
+            <span>📎</span>
+            <span>Material / PDF / YouTube{supportMaterials.length > 0 ? ` (${supportMaterials.length})` : ''}</span>
           </button>
 
           {/* Delete */}
@@ -493,6 +668,169 @@ export default function MeetingDetails({ meeting, onUpdateMeeting, onReplaceMeet
                   <ExternalLink className="w-3 h-3" />
                 </a>
               ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Panel de Material de Apoyo Visual (PDFs, Diapositivas, Imágenes, YouTube y Enlaces) */}
+      {(showMaterialPanel || supportMaterials.length > 0) && (
+        <div className="bg-slate-950/60 border border-amber-500/25 rounded-xl p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-sm">{sessionCategory.emoji}</span>
+              <span className="text-xs font-bold uppercase tracking-wider text-amber-300">
+                Material Visual y Documentos de Apoyo ({supportMaterials.length})
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowMaterialPanel(false)}
+              className="text-slate-400 hover:text-slate-200 p-1 rounded-lg hover:bg-slate-800/60 transition-colors"
+              title="Ocultar panel de material"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          {sessionCategory.isLearning && supportMaterials.length === 0 && (
+            <p className="text-xs text-slate-300 leading-relaxed">
+              Sesión identificada como <strong className="text-amber-200">{sessionCategory.label}</strong>: sube el PDF de la presentación, capturas o pega el enlace del video de YouTube para que Gemini vea los diagramas, tablas y comandos visualmente junto con tu grabación.
+            </p>
+          )}
+
+          {materialError && (
+            <div className="bg-red-950/30 border border-red-500/30 rounded-lg p-2.5 flex items-center justify-between gap-2 text-xs text-red-200">
+              <span>{materialError}</span>
+              <button type="button" onClick={() => setMaterialError(null)} className="text-red-300 hover:text-white p-0.5">
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          <div className="flex flex-col sm:flex-row gap-2">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".pdf,image/png,image/jpeg,image/webp,.txt,.md,.csv"
+              multiple
+              onChange={handleMaterialFilesSelected}
+              className="hidden"
+            />
+            <button
+              type="button"
+              disabled={uploadingMaterial}
+              onClick={() => fileInputRef.current?.click()}
+              className="flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold bg-amber-500/20 hover:bg-amber-500/30 disabled:opacity-60 text-amber-200 border border-amber-500/35 transition-all shrink-0"
+            >
+              {uploadingMaterial ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
+              <span>{uploadingMaterial ? 'Analizando visualmente...' : 'Subir PDF / Imagen'}</span>
+            </button>
+
+            <form onSubmit={handleAddMaterialUrl} className="flex-1 flex gap-2">
+              <input
+                type="url"
+                value={materialUrlInput}
+                onChange={(e) => setMaterialUrlInput(e.target.value)}
+                disabled={uploadingMaterial}
+                placeholder="Pega enlace de YouTube, PDF en Drive o web técnica..."
+                className="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-amber-500"
+              />
+              <button
+                type="submit"
+                disabled={uploadingMaterial || !materialUrlInput.trim()}
+                className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold bg-indigo-600/25 hover:bg-indigo-600/40 disabled:opacity-50 text-indigo-200 border border-indigo-500/35 transition-all shrink-0"
+              >
+                <Play className="w-3.5 h-3.5" />
+                <span>Analizar Video / Link</span>
+              </button>
+            </form>
+          </div>
+
+          {supportMaterials.length > 0 && (
+            <div className="space-y-2 pt-1">
+              {supportMaterials.map((mat) => {
+                const isExpanded = expandedMaterialId === mat.id;
+                const kindEmoji = mat.kind === 'youtube' ? '🎬' : mat.kind === 'image' ? '🖼️' : mat.kind === 'pdf' ? '📄' : '🔗';
+                return (
+                  <div key={mat.id} className="bg-slate-900/80 border border-slate-800 rounded-xl p-3 space-y-2">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-sm">{kindEmoji}</span>
+                          <span className="text-xs font-bold text-slate-100 break-words">{mat.title}</span>
+                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                            mat.visualAnalyzed
+                              ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                              : 'bg-slate-800 text-slate-300 border-slate-700'
+                          }`}>
+                            {mat.visualAnalyzed ? '👁️ Visto visualmente por IA' : '✓ Indexado para IA'}
+                          </span>
+                          {mat.analyzedBy && (
+                            <span className="text-[10px] font-mono text-slate-500">{mat.analyzedBy}</span>
+                          )}
+                        </div>
+                        {mat.summary && (
+                          <p className="text-xs text-slate-300 leading-relaxed">{mat.summary}</p>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-1 shrink-0">
+                        {mat.url && (
+                          <a
+                            href={mat.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="p-1.5 rounded-lg text-cyan-300 hover:bg-slate-800"
+                            title="Abrir enlace original"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                          </a>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteMaterial(mat.id)}
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-red-400 hover:bg-red-500/10"
+                          title="Eliminar material"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {(Array.isArray(mat.visualInsights) && mat.visualInsights.length > 0 || mat.extractedContent) && (
+                      <div>
+                        <button
+                          type="button"
+                          onClick={() => setExpandedMaterialId(isExpanded ? null : mat.id)}
+                          className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-300 hover:text-amber-200"
+                        >
+                          {isExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                          <span>
+                            {isExpanded
+                              ? 'Ocultar detalle técnico extraído'
+                              : `Ver hallazgos visuales y detalle (${mat.visualInsights?.length || 0})`}
+                          </span>
+                        </button>
+                        {isExpanded && (
+                          <div className="mt-2 pt-2 border-t border-slate-800 space-y-2 text-xs text-slate-300">
+                            {Array.isArray(mat.visualInsights) && mat.visualInsights.length > 0 && (
+                              <ul className="list-disc list-inside space-y-1 text-slate-200">
+                                {mat.visualInsights.map((v, vi) => <li key={vi}>{v}</li>)}
+                              </ul>
+                            )}
+                            {mat.extractedContent && (
+                              <pre className="p-2.5 rounded-lg bg-slate-950 border border-slate-800 text-[11px] font-mono text-slate-300 whitespace-pre-wrap max-h-56 overflow-y-auto">
+                                {mat.extractedContent}
+                              </pre>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>

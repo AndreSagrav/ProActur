@@ -264,7 +264,7 @@ router.get('/meetings/:id', async (req, res) => {
 // Actualizar campos o tareas de una reunión (PATCH)
 router.patch('/meetings/:id', async (req, res) => {
   try {
-    const { actionItems, title, summary, keyDecisions, keyTopics, proactiveAdvice, transcript, tags } = req.body;
+    const { actionItems, title, summary, keyDecisions, keyTopics, proactiveAdvice, transcript, tags, sessionType } = req.body;
     const updated = await storageService.updateMeeting(req.params.id, {
       ...(actionItems !== undefined && { actionItems }),
       ...(title !== undefined && { title }),
@@ -273,7 +273,8 @@ router.patch('/meetings/:id', async (req, res) => {
       ...(keyTopics !== undefined && { keyTopics }),
       ...(proactiveAdvice !== undefined && { proactiveAdvice }),
       ...(transcript !== undefined && { transcript }),
-      ...(tags !== undefined && { tags })
+      ...(tags !== undefined && { tags }),
+      ...(sessionType !== undefined && { sessionType })
     });
 
     if (!updated) {
@@ -560,6 +561,14 @@ router.post('/meetings/live-finalize', async (req, res) => {
       finalTags.push('auditada-ia');
     }
 
+    const detectedType = aiService.classifySessionType({
+      title: finalTitle,
+      summary: finalSummary,
+      keyTopics: finalTopics,
+      transcript: finalTranscript,
+      tags: finalTags
+    });
+
     const saved = await storageService.saveMeeting({
       ...(meetingData.id ? { id: meetingData.id } : {}),
       title: finalTitle,
@@ -570,6 +579,8 @@ router.post('/meetings/live-finalize', async (req, res) => {
       proactiveAdvice: finalAdvice,
       transcript: finalTranscript,
       tags: finalTags,
+      sessionType: detectedType,
+      ...(qualityAudit ? { qualityAudit } : {}),
       source: 'live-meeting',
       createdAt: meetingData.createdAt || new Date().toISOString()
     });
@@ -639,6 +650,7 @@ router.post('/meetings/process-audio', upload.single('audio'), async (req, res) 
     const saved = await storageService.saveMeeting({
       ...result,
       title: finalTitle,
+      sessionType: aiService.classifySessionType({ ...result, title: finalTitle }),
       source: 'audio',
       audioSize: req.file ? req.file.size : (audioBuffer ? audioBuffer.length : 0)
     });
@@ -689,6 +701,7 @@ router.post('/meetings/process-text', async (req, res) => {
     const saved = await storageService.saveMeeting({
       ...result,
       title: finalTitle,
+      sessionType: aiService.classifySessionType({ ...result, title: finalTitle }),
       source: 'text'
     });
 
@@ -1075,6 +1088,83 @@ router.post('/meetings/:id/reaudit', async (req, res) => {
     });
   } catch (err) {
     console.error('[Meeting Triple Reaudit Error]:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Adjuntar y analizar visualmente PDF, imagen, documento, enlace web o video de YouTube como material de apoyo
+router.post('/meetings/:id/materials', upload.single('file'), async (req, res) => {
+  try {
+    const meeting = await storageService.getMeetingById(req.params.id);
+    if (!meeting) {
+      return res.status(404).json({ error: 'Reunión no encontrada' });
+    }
+
+    const rawUrl = req.body?.url ? String(req.body.url).trim() : '';
+    const fileBuffer = req.file?.buffer || null;
+    if (!fileBuffer && !rawUrl) {
+      return res.status(400).json({ error: 'Adjunta un archivo (PDF, imagen, texto) o envía un enlace / video de YouTube.' });
+    }
+
+    const material = await aiService.analyzeSupportMaterial({
+      fileBuffer,
+      mimeType: req.file?.mimetype || null,
+      fileName: req.file?.originalname || req.body?.title || null,
+      url: rawUrl || null,
+      userNote: req.body?.note || '',
+      meetingContext: {
+        title: meeting.title,
+        summary: meeting.summary,
+        keyTopics: meeting.keyTopics
+      }
+    });
+
+    const existingMaterials = Array.isArray(meeting.supportMaterials) ? meeting.supportMaterials : [];
+    const nextMaterials = [...existingMaterials, material].slice(-12);
+
+    const existingTags = Array.isArray(meeting.tags) ? meeting.tags : [];
+    const tagSet = new Set(existingTags);
+    tagSet.add('material-visual');
+    if (material.kind === 'youtube') tagSet.add('video-youtube');
+
+    const sessionType = meeting.sessionType || aiService.classifySessionType(meeting);
+    const updated = await storageService.updateMeeting(meeting.id, {
+      supportMaterials: nextMaterials,
+      sessionType,
+      tags: Array.from(tagSet)
+    });
+
+    res.json({
+      success: true,
+      material,
+      meeting: updated || { ...meeting, supportMaterials: nextMaterials, sessionType, tags: Array.from(tagSet) }
+    });
+  } catch (err) {
+    console.error('[Meeting Material Error]:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Eliminar un material de apoyo adjunto
+router.delete('/meetings/:id/materials/:materialId', async (req, res) => {
+  try {
+    const meeting = await storageService.getMeetingById(req.params.id);
+    if (!meeting) {
+      return res.status(404).json({ error: 'Reunión no encontrada' });
+    }
+
+    const existing = Array.isArray(meeting.supportMaterials) ? meeting.supportMaterials : [];
+    const nextMaterials = existing.filter(m => m && m.id !== req.params.materialId);
+    const updated = await storageService.updateMeeting(meeting.id, {
+      supportMaterials: nextMaterials
+    });
+
+    res.json({
+      success: true,
+      meeting: updated || { ...meeting, supportMaterials: nextMaterials }
+    });
+  } catch (err) {
+    console.error('[Meeting Delete Material Error]:', err);
     res.status(500).json({ error: err.message });
   }
 });
