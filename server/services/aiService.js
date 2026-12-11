@@ -87,24 +87,19 @@ class AIService {
   }
 
   buildWhisperPrompt(meetingTitle = '', recentTranscript = '') {
-    // IMPORTANTE: sin etiquetas tipo "Tema:" o "Vocabulario clave:" y sin contaminar reuniones ajenas con jerga CCTV.
-    const titlePart = (meetingTitle && !this.isGenericTitle(meetingTitle)) ? `${meetingTitle}. ` : '';
-    const ctx = `${meetingTitle || ''} ${recentTranscript || ''}`.toLowerCase();
-    const glossaries = [];
-    if (/hik|ivms|cctv|c[aá]mara|nvr|dvr|deepinmind|pcnvr|videovigilancia/.test(ctx)) {
-      glossaries.push(WHISPER_GLOSSARY_CCTV);
+    // NUNCA inyectar texto previo de la transcripción en prompt: en Whisper provoca bucles
+    // auto-reforzados de alucinación ("Sose of this, the Lord...", "Tema. Tema...").
+    const cleanTitle = (meetingTitle && !this.isGenericTitle(meetingTitle)) ? meetingTitle.trim() : '';
+    const ctx = `${cleanTitle} ${String(recentTranscript || '').slice(0, 600)}`.toLowerCase();
+    const parts = [];
+    if (cleanTitle) parts.push(cleanTitle);
+    if (/vsol|v-sol|olt|onu|ont|gpon|xgpon|iptv|igmp|vlan|sip|fibra|odn|omci|otdr|wdm|odf|ince|stb|wireshark|huawei|zte/.test(ctx)) {
+      parts.push('V-SOL, INCE, OLT, ONU, ONT, OTDR, WDM, ODF, GPON, XGS-PON, ODN, OMCI, IPTV, IGMP, VLAN, SIP, RTP.');
     }
-    if (/vsol|olt|onu|ont|gpon|xgpon|iptv|igmp|vlan|sip|fibra|odn|omci|stb|wireshark|huawei|zte|telecom|red(?:es)?/.test(ctx)) {
-      glossaries.push(WHISPER_GLOSSARY_TELECOM);
+    if (/hik|ivms|cctv|nvr|dvr|deepinmind|pcnvr/.test(ctx)) {
+      parts.push(WHISPER_GLOSSARY_CCTV);
     }
-    if (/sinpe|bac|wink|popular|edus|ccss|colones|costa rica|finanz|presupuesto/.test(ctx)) {
-      glossaries.push(WHISPER_GLOSSARY_GENERAL);
-    }
-    const tail = recentTranscript
-      ? this.collapseWhisperLoops(recentTranscript.slice(-220)).trim().slice(-180)
-      : '';
-    const full = `${titlePart}${glossaries.join(' ')}${tail ? ' ' + tail : ''}`.trim();
-    return full.slice(0, 600);
+    return parts.join('. ').slice(0, 260);
   }
 
   /**
@@ -737,18 +732,18 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
       const form = new FormData();
 
       let ext = 'webm';
-      let type = mimeType || 'audio/webm';
-      if (type.includes('mp4') || type.includes('m4a')) {
+      const cleanType = String(mimeType || 'audio/webm').split(';')[0].trim() || 'audio/webm';
+      if (cleanType.includes('mp4') || cleanType.includes('m4a')) {
         ext = 'm4a';
-      } else if (type.includes('wav')) {
+      } else if (cleanType.includes('wav')) {
         ext = 'wav';
-      } else if (type.includes('ogg')) {
+      } else if (cleanType.includes('ogg')) {
         ext = 'ogg';
       }
 
       form.append('file', audioBuffer, {
         filename: `audio.${ext}`,
-        contentType: type
+        contentType: cleanType
       });
       form.append('model', whisperModel);
       // Detección automática de idioma: forzar 'es' en capacitaciones en inglés/chino producía texto basura.
