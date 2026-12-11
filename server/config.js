@@ -28,6 +28,8 @@ module.exports = {
   CEREBRAS_API_KEY: process.env.CEREBRAS_API_KEY || '',
   CEREBRAS_MODEL: process.env.CEREBRAS_MODEL || 'llama-3.3-70b',
 
+  TAVILY_API_KEY: process.env.TAVILY_API_KEY || '',
+
   NOTION_API_KEY: process.env.NOTION_API_KEY || '',
   NOTION_DATABASE_ID: process.env.NOTION_DATABASE_ID || ''
 };

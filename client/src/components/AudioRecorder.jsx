@@ -959,7 +959,7 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
     try {
       const payload = {
         title: current.title || 'Reunión en Vivo',
-        transcript: currentFullTranscript.slice(-6000),
+        transcript: currentFullTranscript.slice(-10000),
         newTranscriptChunk: speechDelta,
         userNotes: userNotesText,
         language: audioLangRef.current || 'auto',
@@ -1088,8 +1088,20 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
       };
 
       const wordsCount = updatedTranscript.split(/\s+/).filter(Boolean).length;
+      const deltaWords = typeof data.deltaWords === 'number'
+        ? data.deltaWords
+        : (data.lastChunkTranscript ? data.lastChunkTranscript.trim().split(/\s+/).filter(Boolean).length : 0);
+      const engineLabel = data.transcriptionEngine && data.transcriptionEngine.startsWith('gemini-audio')
+        ? ' · Gemini Audio'
+        : '';
       const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-      setLiveStatusMessage(`✓ Notas al día (${timeStr}) • ${wordsCount} palabras transcritas`);
+      if (deltaWords > 0) {
+        setLiveStatusMessage(`✓ Notas al día (${timeStr})${engineLabel} • +${deltaWords} pal. (${wordsCount} total)`);
+      } else if (hasPcmAudio) {
+        setLiveStatusMessage(`⚠️ Audio sin voz transcrita (${timeStr}) • ${wordsCount} pal. — verifica fuente/volumen`);
+      } else {
+        setLiveStatusMessage(`✓ Notas al día (${timeStr}) • ${wordsCount} palabras transcritas`);
+      }
 
       // Respaldar en IndexedDB y periódicamente en Supabase
       await syncLiveCheckpoint({

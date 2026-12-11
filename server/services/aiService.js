@@ -2,8 +2,12 @@ const zlib = require('zlib');
 const config = require('../config');
 const modelRegistryService = require('./modelRegistryService');
 
-const WHISPER_DOMAIN_GLOSSARY =
-  'HikCentral, HikCentral Professional, iVMS-4200, PCNVR, DeepinMind, Hikvision, ProActur, SINPE Móvil, BAC Credomatic, Coopenae, Banco Popular, Wink, EDUS, CCSS, colones, dólares, Costa Rica, VSOL, OLT, ONU, ONT, GPON, XGPON, XGS-PON, ODN, OMCI, OAM, SFP, IPTV, IGMP, IGMPv2, STB, VLAN, SIP, RTP, RTCP, NAT, ALG, DHCPv6, SLAAC, dBm, Huawei, ZTE, Wireshark.';
+const WHISPER_GLOSSARY_CCTV =
+  'HikCentral, HikCentral Professional, iVMS-4200, PCNVR, DeepinMind, Hikvision, NVR, DVR.';
+const WHISPER_GLOSSARY_TELECOM =
+  'VSOL, OLT, ONU, ONT, GPON, XGPON, XGS-PON, ODN, OMCI, OAM, SFP, IPTV, IGMP, IGMPv2, STB, VLAN, SIP, RTP, RTCP, NAT, ALG, DHCPv6, SLAAC, dBm, Huawei, ZTE, Wireshark.';
+const WHISPER_GLOSSARY_GENERAL =
+  'ProActur, Costa Rica, SINPE Móvil, BAC Credomatic, Banco Popular, Wink, EDUS, CCSS.';
 
 class AIService {
   constructor() {
@@ -12,6 +16,7 @@ class AIService {
     this.groqModel = config.GROQ_CHAT_MODEL || 'openai/gpt-oss-120b';
     this.cerebrasModel = config.CEREBRAS_MODEL || 'llama-3.3-70b';
     this.timeoutMs = 120000;
+    this._whisperCooldownUntil = new Map();
   }
 
     /**
@@ -82,13 +87,23 @@ class AIService {
   }
 
   buildWhisperPrompt(meetingTitle = '', recentTranscript = '') {
-    // IMPORTANTE: sin etiquetas tipo "Tema:" o "Vocabulario clave:". Whisper repite literalmente el prompt
-    // durante silencios (causaba bucles "Tema. Tema. Tema..." en las transcripciones).
+    // IMPORTANTE: sin etiquetas tipo "Tema:" o "Vocabulario clave:" y sin contaminar reuniones ajenas con jerga CCTV.
     const titlePart = (meetingTitle && !this.isGenericTitle(meetingTitle)) ? `${meetingTitle}. ` : '';
+    const ctx = `${meetingTitle || ''} ${recentTranscript || ''}`.toLowerCase();
+    const glossaries = [];
+    if (/hik|ivms|cctv|c[aá]mara|nvr|dvr|deepinmind|pcnvr|videovigilancia/.test(ctx)) {
+      glossaries.push(WHISPER_GLOSSARY_CCTV);
+    }
+    if (/vsol|olt|onu|ont|gpon|xgpon|iptv|igmp|vlan|sip|fibra|odn|omci|stb|wireshark|huawei|zte|telecom|red(?:es)?/.test(ctx)) {
+      glossaries.push(WHISPER_GLOSSARY_TELECOM);
+    }
+    if (/sinpe|bac|wink|popular|edus|ccss|colones|costa rica|finanz|presupuesto/.test(ctx)) {
+      glossaries.push(WHISPER_GLOSSARY_GENERAL);
+    }
     const tail = recentTranscript
       ? this.collapseWhisperLoops(recentTranscript.slice(-220)).trim().slice(-180)
       : '';
-    const full = `${titlePart}${WHISPER_DOMAIN_GLOSSARY}${tail ? ' ' + tail : ''}`;
+    const full = `${titlePart}${glossaries.join(' ')}${tail ? ' ' + tail : ''}`.trim();
     return full.slice(0, 600);
   }
 
@@ -402,17 +417,17 @@ Debes responder ÚNICAMENTE con un objeto JSON válido (sin markdown, sin bloque
       .join('')
       .trim();
 
-    if (formatted.length > 950) {
+    if (formatted.length > 1850) {
       const compactLines = formatted.split(/\r?\n/).filter(Boolean);
       const nowLine = compactLines.find(l => l.startsWith('🔴')) || compactLines[0] || '';
-      const bullets = compactLines.filter(l => /^[•\-*]\s+/.test(l)).slice(0, 5);
+      const bullets = compactLines.filter(l => /^[•\-*]\s+/.test(l)).slice(0, 8);
       if (bullets.length > 0) {
-        const rebuilt = [nowLine, '📌 SÍNTESIS COMPACTA:', ...bullets].filter(Boolean).join('\n');
-        formatted = rebuilt.slice(0, 950).trim();
+        const rebuilt = [nowLine, '📌 EVOLUCIÓN Y SÍNTESIS:', ...bullets].filter(Boolean).join('\n');
+        formatted = rebuilt.slice(0, 1850).trim();
       } else {
-        const cut = formatted.slice(0, 947);
+        const cut = formatted.slice(0, 1847);
         const lastPeriod = Math.max(cut.lastIndexOf('. '), cut.lastIndexOf(' '));
-        formatted = (lastPeriod > 400 ? cut.slice(0, lastPeriod + 1) : cut).trim();
+        formatted = (lastPeriod > 600 ? cut.slice(0, lastPeriod + 1) : cut).trim();
       }
     }
 
@@ -638,13 +653,13 @@ Debes responder ÚNICAMENTE con un objeto JSON válido (sin markdown, sin bloque
     return `[INICIO DE LA SESIÓN]\n${head}\n\n[FRAGMENTOS RELEVANTES INTERMEDIOS]\n${middleFormatted}\n\n[PARTE MÁS RECIENTE / CIERRE]\n${tail}`;
   }
 
-  buildLivePrompt(meetingTitle, recentTranscript, newChunkText = '', previousContext = null, userNotes = '') {
+  buildLivePrompt(meetingTitle, recentTranscript, newChunkText = '', previousContext = null, userNotes = '', audioOnlyMode = false) {
     return `
-Eres ProActur AI, el copiloto ejecutivo y tomador de notas experto de un seminario o reunión EN CURSO EN TIEMPO REAL.
-Tu misión es tomar notas completas, detalladas y acumulativas mientras la sesión SIGUE ABIERTA.
+Eres ProActur AI, el copiloto ejecutivo y tomador de notas experto de una sesión o reunión EN CURSO EN TIEMPO REAL.
+Tu misión es tomar notas completas, precisas y acumulativas conforme avanza la sesión SIN inventar contenido.
 
 Título de la sesión: ${meetingTitle || 'Sesión en vivo'}
-Estado acumulado previo (consérvalo integrado con lo nuevo, eliminando repeticiones):
+Estado acumulado previo (consérvalo integrado con lo nuevo, eliminando repeticiones y cualquier relleno sin sustento):
 - Resumen acumulado previo: ${JSON.stringify(previousContext?.summary || '')}
 - Temas clave previos: ${JSON.stringify(previousContext?.keyTopics || [])}
 - Decisiones previas: ${JSON.stringify(previousContext?.keyDecisions || [])}
@@ -653,28 +668,29 @@ Estado acumulado previo (consérvalo integrado con lo nuevo, eliminando repetici
 
 ${userNotes ? `Notas manuales del usuario:\n${userNotes}\n` : ''}
 ${recentTranscript ? `Contexto reciente de la conversación:\n${recentTranscript}\n` : ''}
-${newChunkText ? `LO ÚLTIMO HABLADO AHORA MISMO (Analiza e incorpora esto al instante):\n"${newChunkText}"\n` : 'Analiza el audio y notas provistas de la sesión.'}
+${newChunkText ? `LO ÚLTIMO HABLADO AHORA MISMO (Analiza e incorpora esto al instante):\n"${newChunkText}"\n` : (audioOnlyMode ? 'AUDIO ADJUNTO DIRECTO DE ESTE BLOQUE: Escucha atentamente el clip adjunto, transcríbelo fielmente en "transcript" e intégralo al resumen.' : 'Analiza el audio y notas provistas de la sesión.')}
 
 INSTRUCCIONES CRÍTICAS:
 1. PROHIBIDO decir "la sesión concluyó", "cierre de reunión", "finalización formal", "gestión de bajas" o "agradecimientos finales": la reunión sigue EN VIVO en curso.
-2. En "summary", sé ULTRA-COMPACTO (MÁXIMO 120 palabras en total) usando SIEMPRE este formato exacto para lectura rápida de un vistazo:
-   - Primera línea arriba: "🔴 AHORA: [1 sola frase directa de máximo 20-25 palabras sobre lo que se está explicando en este instante]"
-   - Debajo: "📌 SÍNTESIS COMPACTA:" seguido de MÁXIMO 4 a 5 viñetas ("•") de una sola línea corta cada una, agrupando por módulos o temas principales toda la sesión sin repetir ideas ni escribir párrafos largos.
-   - Al integrar lo nuevo al resumen previo, SINTETIZA y FUSIONA los temas anteriores dentro de esas 4 a 5 viñetas en lugar de seguir agregando texto al final.
-3. Normaliza automáticamente términos técnicos mal escuchados por voz: "XEMERAL" / "Getic Central" / "Hit Central" / "XCentra" / "PsyCentral" -> "HikCentral"; "BMS" / "IBMS" -> "iVMS-4200"; "PCNBR" -> "PCNVR"; "Deepming" -> "DeepinMind".
-4. En "keyTopics" (8 a 12), "keyDecisions" (8 a 12 conclusiones/acuerdos), "actionItems" (6 a 10) y "proactiveAdvice" (5 a 8), consolida los puntos sin repetir variantes de la misma idea y coloca LOS PUNTOS MÁS RECIENTES E IMPORTANTES PRIMERO ARRIBA de cada lista.
-5. En "transcript", devuelve únicamente el texto limpio del último fragmento hablado en su idioma ORIGINAL (el servidor ya conserva la transcripción total acumulada).
-6. IDIOMA: La sesión puede estar en inglés, chino u otro idioma. Comprende el idioma original y redacta SIEMPRE "title", "summary", "keyTopics", "keyDecisions", "actionItems" y "proactiveAdvice" en ESPAÑOL profesional. Ignora ruido, repeticiones sin sentido o frases inconexas del reconocimiento de voz: no las conviertas en acuerdos ni tareas.
+2. En "summary" (máximo 240 palabras), usa siempre este formato limpio:
+   - Primera línea: "🔴 AHORA: [1 frase concreta sobre lo que se está tratando en este momento]"
+   - Debajo: "📌 EVOLUCIÓN Y SÍNTESIS:" seguido de 1 a 8 viñetas ("•") según la duración y contenido REAL hablado. Al avanzar una reunión larga (15-60+ min), consolida los bloques temáticos anteriores y añade los bloques nuevos para reflejar TODO lo tratado hasta ahora sin quedar estancado en los primeros minutos.
+3. Respeta estrictamente la terminología real de esta sesión. PROHIBIDO inyectar nombres de otros dominios o herramientas no mencionadas (como HikCentral, iVMS o sistemas ajenos) si no aparecen en el audio.
+4. CERO RELLENO CORPORATIVO Y CERO INVENCIONES: Incluye SOLO los elementos con evidencia real (de 0 a 12 en keyTopics/keyDecisions, 0 a 10 en actionItems, 0 a 8 en proactiveAdvice). Si apenas empieza la sesión o el bloque tiene poco contenido, devuelve pocos ítems o listas vacías; PROHIBIDO inventar frases de relleno como "monitoreo de estabilidad", "documentación actualizada" o "gestión de preguntas de la audiencia" si no se dijeron explícitamente.
+5. ${audioOnlyMode
+  ? 'AUDIO ADJUNTO DIRECTO: Escucha con máxima atención el clip de audio adjunto y transcribe en "transcript" TODO lo hablado palabra por palabra en su idioma ORIGINAL. Si el clip contiene únicamente silencio o ruido ininteligible sin palabras claras, devuelve "transcript": "" y conserva exactamente el resumen previo sin inventar nada.'
+  : 'En "transcript", devuelve únicamente el texto limpio del último fragmento hablado en su idioma ORIGINAL (el servidor ya conserva la transcripción total acumulada).'}
+6. IDIOMA: La sesión puede estar en inglés, chino, español u otro idioma. Comprende el idioma original y redacta SIEMPRE "title", "summary", "keyTopics", "keyDecisions", "actionItems" y "proactiveAdvice" en ESPAÑOL profesional. Ignora ruido o repeticiones sin sentido del reconocimiento de voz: no las conviertas en acuerdos ni tareas.
 
 Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
 {
-  "title": "Título ejecutivo conciso (máximo 5 a 7 palabras) del tema central (ej. 'Certificación HikCentral Professional')",
-  "summary": "🔴 AHORA: Frase breve de lo actual.\n\n📌 SÍNTESIS COMPACTA:\n• Punto clave 1\n• Punto clave 2\n• Punto clave 3\n• Punto clave 4",
-  "keyTopics": ["Tema más reciente", "Tema o módulo previo"],
-  "keyDecisions": ["Conclusión o acuerdo más reciente", "Acuerdo previo relevante"],
+  "title": "Título ejecutivo conciso (máximo 5 a 7 palabras) del tema central real",
+  "summary": "🔴 AHORA: Frase breve y fiel de lo actual.\n\n📌 EVOLUCIÓN Y SÍNTESIS:\n• Punto clave real 1\n• Punto clave real 2",
+  "keyTopics": ["Tema real tratado"],
+  "keyDecisions": ["Conclusión o acuerdo real"],
   "actionItems": [
     {
-      "task": "Descripción clara del compromiso o punto de acción",
+      "task": "Descripción clara del compromiso real",
       "assignee": "Responsable asignado o 'Por asignar'",
       "priority": "Alta | Media | Baja",
       "deadline": "Fecha límite o 'Pendiente'",
@@ -682,9 +698,9 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
     }
   ],
   "proactiveAdvice": [
-    "Nota analítica, consejo proactivo o alerta relevante más reciente"
+    "Nota analítica o alerta relevante basada en lo hablado"
   ],
-  "transcript": "Transcripción limpia del fragmento reciente"
+  "transcript": "Transcripción fiel y limpia del audio/fragmento reciente (o vacío si fue silencio)"
 }
 `;
   }
@@ -700,6 +716,12 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
     const timeoutMs = Number(opts.timeoutMs) || 12000;
     const whisperModel = opts.model || config.GROQ_WHISPER_MODEL || 'whisper-large-v3-turbo';
     const promptHint = (opts.prompt || '').trim();
+
+    const coolUntil = this._whisperCooldownUntil?.get(whisperModel) || 0;
+    if (Date.now() < coolUntil) {
+      console.warn(`[Groq Whisper Cooldown] ${whisperModel} en pausa (${Math.ceil((coolUntil - Date.now()) / 1000)}s restantes).`);
+      return '';
+    }
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -754,6 +776,11 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
 
       if (!response.ok) {
         const errText = await response.text();
+        if (response.status === 429) {
+          const retryHeader = parseInt(response.headers.get('retry-after') || '90', 10);
+          const cooldownSec = Number.isFinite(retryHeader) ? Math.min(180, Math.max(30, retryHeader)) : 90;
+          this._whisperCooldownUntil?.set(whisperModel, Date.now() + cooldownSec * 1000);
+        }
         console.warn(`[Groq Whisper Error ${response.status} (${whisperModel})]:`, errText);
         return '';
       }
@@ -761,15 +788,15 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
       const data = await response.json();
       let text = '';
       if (Array.isArray(data.segments) && data.segments.length > 0) {
-        // Descartar segmentos que Whisper marcó como silencio/ruido (fuente principal de alucinaciones)
+        // Descartar únicamente segmentos claramente mudos o bucles extremos (sin perder voz baja o inglés técnico)
         text = data.segments
           .filter(seg => {
             const noSpeech = Number(seg.no_speech_prob) || 0;
             const logprob = Number(seg.avg_logprob);
             const compression = Number(seg.compression_ratio) || 0;
-            if (noSpeech > 0.85) return false;
-            if (noSpeech > 0.6 && (Number.isNaN(logprob) || logprob < -0.8)) return false;
-            if (compression > 2.6) return false; // texto repetitivo en bucle
+            if (noSpeech > 0.90) return false;
+            if (noSpeech > 0.78 && (Number.isNaN(logprob) || logprob < -1.15)) return false;
+            if (compression > 2.8) return false;
             return true;
           })
           .map(seg => (seg.text || '').trim())
@@ -987,8 +1014,8 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
 
   async analyzeLiveMeeting({ meetingTitle, transcript, newTranscriptChunk, userNotes, audioBuffer, mimeType, previousContext, language = 'auto' }) {
     const startedAt = Date.now();
-    // Presupuesto estricto de tiempo total (14s) para responder siempre por debajo del timeout del cliente (25s) y Vercel
-    const TOTAL_LIVE_BUDGET_MS = 14000;
+    // Presupuesto estricto de tiempo total (16.5s) para responder por debajo del timeout del cliente (25s) y Vercel (60s)
+    const TOTAL_LIVE_BUDGET_MS = 16500;
     const getRemainingMs = () => TOTAL_LIVE_BUDGET_MS - (Date.now() - startedAt);
 
     const cleanPreviousContext = this.sanitizePreviousContext(previousContext);
@@ -998,9 +1025,11 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
     const baseTranscript = this.collapseWhisperLoops(this.normalizeDomainTerminology((transcript || '').trim()));
     let speechDelta = (newTranscriptChunk || '').trim();
     let whisperText = '';
+    let whisperEngineUsed = null;
+    const hasIncomingAudio = Boolean(audioBuffer && audioBuffer.length >= 400);
 
     // 1. Transcribir SIEMPRE el nuevo fragmento de audio entrante con glosario contextual y fallback automático
-    if (audioBuffer && audioBuffer.length >= 400) {
+    if (hasIncomingAudio) {
       const primaryWhisperModel = config.GROQ_WHISPER_MODEL || 'whisper-large-v3';
       const fallbackWhisperModel = primaryWhisperModel === 'whisper-large-v3' ? 'whisper-large-v3-turbo' : 'whisper-large-v3';
       const whisperPrompt = this.buildWhisperPrompt(cleanMeetingTitle || cleanPreviousContext?.title, baseTranscript);
@@ -1014,6 +1043,7 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
           language
         });
         whisperText = this.filterWhisperHallucinations(rawWhisper);
+        if (whisperText) whisperEngineUsed = primaryWhisperModel;
       } catch (wErr) {
         console.warn(`[Whisper Live Warn] (${primaryWhisperModel}):`, wErr.message);
       }
@@ -1029,6 +1059,7 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
           });
           whisperText = this.filterWhisperHallucinations(rawFallback);
           if (whisperText) {
+            whisperEngineUsed = fallbackWhisperModel;
             console.log(`[Whisper Live Fallback OK] (${fallbackWhisperModel})`);
           }
         } catch (fErr) {
@@ -1048,7 +1079,7 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
     const notesText = (userNotes || '').trim();
     const hasPrevSummary = Boolean(cleanPreviousContext?.summary && cleanPreviousContext.summary.trim().length > 20);
 
-    // 2. Si no hay nada nuevo ni previo, estado de espera limpio
+    // 2. Si no hay nada nuevo ni previo ni audio entrante, estado de espera limpio
     if (!fullAccumulatedTranscript && !notesText && !audioBuffer) {
       return {
         summary: 'Escuchando sesión en vivo...',
@@ -1059,12 +1090,14 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
           ? cleanPreviousContext.proactiveAdvice
           : ['Habla al micrófono o escribe notas para que ProActur tome apuntes y acuerdos en tiempo real.'],
         transcript: '',
-        lastChunkTranscript: ''
+        lastChunkTranscript: '',
+        deltaWords: 0,
+        transcriptionEngine: 'idle'
       };
     }
 
-    // 3. Si este bloque fue silencio puro (sin texto nuevo) y ya tenemos resumen previo sin notas nuevas, preservar limpio sin gastar cuota LLM
-    if (!deltaText && hasPrevSummary && !notesText) {
+    // 3. Omitir LLM solo si NO hubo texto nuevo NI audio entrante (nunca bloquear el rescate por Gemini Audio)
+    if (!deltaText && hasPrevSummary && !notesText && !hasIncomingAudio) {
       return {
         title: cleanPreviousContext?.title,
         summary: cleanPreviousContext.summary,
@@ -1073,24 +1106,30 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
         actionItems: cleanPreviousContext?.actionItems || [],
         proactiveAdvice: cleanPreviousContext?.proactiveAdvice || [],
         transcript: fullAccumulatedTranscript,
-        lastChunkTranscript: ''
+        lastChunkTranscript: '',
+        deltaWords: 0,
+        transcriptionEngine: 'idle'
       };
     }
 
-    // Mantener contexto reciente compacto (4500 chars) para minimizar latencia sin perder el historial completo en fullAccumulatedTranscript
-    const recentTranscript = fullAccumulatedTranscript.slice(-4500);
-    const prompt = this.buildLivePrompt(cleanMeetingTitle || cleanPreviousContext?.title, recentTranscript, deltaText, cleanPreviousContext, notesText);
+    // Mantener contexto reciente amplio (9000 chars) para síntesis evolutiva sin perder el historial completo
+    const recentTranscript = fullAccumulatedTranscript.slice(-9000);
+    const needMultimodalAudio = Boolean(!deltaText && !notesText && hasIncomingAudio);
+    const prompt = this.buildLivePrompt(cleanMeetingTitle || cleanPreviousContext?.title, recentTranscript, deltaText, cleanPreviousContext, notesText, needMultimodalAudio);
 
     // 4. Selección dinámica vía ModelRegistry + Circuit Breaker:
-    // - Si ya hay texto (Whisper / SpeechRecognition / notas), usa ranking 'live_fast' (Groq/Cerebras primero, saltando caídos en 0 ms)
-    // - Si no hay texto pero sí audio, usa máximo 2 modelos 'multimodal_audio' rápidos
-    const needMultimodalAudio = Boolean(!deltaText && !notesText && audioBuffer);
+    // - Si ya hay texto (Whisper / SpeechRecognition / notas), usa ranking 'live_fast'
+    // - Si Whisper no devolvió texto pero llegó audio real, rescata transcribiendo directamente con Gemini Audio
     let liveModels = await modelRegistryService.getModelsForRole(
       needMultimodalAudio ? 'multimodal_audio' : 'live_fast',
-      { maxCount: needMultimodalAudio ? 2 : 6 }
+      { maxCount: needMultimodalAudio ? 3 : 6 }
     );
 
-    if (needMultimodalAudio && recentTranscript) {
+    if (needMultimodalAudio && !liveModels.some(m => m.provider === 'gemini')) {
+      liveModels = this.getGeminiModels().slice(0, 3).map(m => ({ provider: 'gemini', model: m }));
+    }
+
+    if (needMultimodalAudio && recentTranscript && !hasPrevSummary) {
       const fastTextBackup = await modelRegistryService.getModelsForRole('live_fast', {
         maxCount: 1,
         excludeProviders: ['gemini']
@@ -1112,8 +1151,8 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
 
       const { provider, model } = item;
       const attemptTimeout = Math.min(
-        (provider === 'gemini' && needMultimodalAudio) ? 6000 : 4800,
-        Math.max(1800, remaining - 300)
+        (provider === 'gemini' && needMultimodalAudio) ? 9000 : 4800,
+        Math.max(1800, remaining - 400)
       );
 
       const callStartedAt = Date.now();
@@ -1141,13 +1180,31 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
 
         if (result && result.summary) {
           modelRegistryService.recordSuccess(provider, model, Date.now() - callStartedAt);
+          const modelChunkText = !deltaText && result.transcript && result.transcript.length > 5
+            ? this.normalizeDomainTerminology(this.filterWhisperHallucinations(result.transcript))
+            : '';
+
+          // Si era modo audio puro y Gemini tampoco detectó voz clara, conservar estado previo sin inventar resumen
+          if (needMultimodalAudio && !modelChunkText && hasPrevSummary) {
+            await modelRegistryService.flushPendingWrites(800);
+            return {
+              title: cleanPreviousContext?.title,
+              summary: cleanPreviousContext.summary,
+              keyTopics: cleanPreviousContext?.keyTopics || [],
+              keyDecisions: cleanPreviousContext?.keyDecisions || [],
+              actionItems: cleanPreviousContext?.actionItems || [],
+              proactiveAdvice: cleanPreviousContext?.proactiveAdvice || [],
+              transcript: fullAccumulatedTranscript,
+              lastChunkTranscript: '',
+              deltaWords: 0,
+              transcriptionEngine: 'silence-or-unintelligible'
+            };
+          }
+
           const mergedTopics = this.mergeUniqueStrings(cleanPreviousContext?.keyTopics, result.keyTopics, 16);
           const mergedDecisions = this.mergeUniqueStrings(cleanPreviousContext?.keyDecisions, result.keyDecisions, 16);
           const mergedActions = this.mergeActionItems(cleanPreviousContext?.actionItems, result.actionItems, 14);
           const mergedAdvice = this.mergeUniqueStrings(cleanPreviousContext?.proactiveAdvice, result.proactiveAdvice, 12);
-          const modelChunkText = !deltaText && result.transcript && result.transcript.length > 5
-            ? this.normalizeDomainTerminology(this.filterWhisperHallucinations(result.transcript))
-            : '';
           const finalTranscript = modelChunkText
             ? this.appendTranscriptDelta(fullAccumulatedTranscript, modelChunkText)
             : fullAccumulatedTranscript;
@@ -1161,6 +1218,10 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
             ? this.normalizeDomainTerminology(result.title)
             : cleanPreviousContext?.title;
 
+          const effectiveDelta = deltaText || modelChunkText;
+          const deltaWords = effectiveDelta ? effectiveDelta.split(/\s+/).filter(Boolean).length : 0;
+          const transcriptionEngine = whisperEngineUsed || (modelChunkText ? `gemini-audio:${model}` : (speechDelta ? 'browser-speech' : 'text-only'));
+
           await modelRegistryService.flushPendingWrites(800);
           return {
             ...result,
@@ -1171,7 +1232,9 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
             actionItems: mergedActions,
             proactiveAdvice: mergedAdvice,
             transcript: finalTranscript,
-            lastChunkTranscript: deltaText || modelChunkText
+            lastChunkTranscript: effectiveDelta,
+            deltaWords,
+            transcriptionEngine
           };
         }
 
@@ -1186,6 +1249,7 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
     console.warn('[AI Engine] Activando motor determinista local preservando acumulado...');
     await modelRegistryService.flushPendingWrites(800);
     const fallback = this.generateDeterministicFallback(deltaText || recentTranscript, cleanMeetingTitle, notesText);
+    const fallbackDeltaWords = deltaText ? deltaText.split(/\s+/).filter(Boolean).length : 0;
     return {
       ...fallback,
       title: cleanPreviousContext?.title || cleanMeetingTitle || undefined,
@@ -1197,7 +1261,9 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
       actionItems: this.mergeActionItems(cleanPreviousContext?.actionItems, fallback.actionItems, 14),
       proactiveAdvice: this.mergeUniqueStrings(cleanPreviousContext?.proactiveAdvice, fallback.proactiveAdvice, 12),
       transcript: fullAccumulatedTranscript,
-      lastChunkTranscript: deltaText
+      lastChunkTranscript: deltaText,
+      deltaWords: fallbackDeltaWords,
+      transcriptionEngine: whisperEngineUsed || 'none'
     };
   }
 
@@ -2864,20 +2930,34 @@ Responde ÚNICAMENTE con un objeto JSON válido (sin markdown):
   }
 
   /**
-   * Consulta web gratuita de respaldo (DuckDuckGo Instant Answer + Wikipedia API) en caso de que
-   * todos los modelos Gemini con google_search nativo estén en cooldown 429 al responder con Groq/OpenRouter.
+   * Limpia entidades HTML básicas y etiquetas para extraer resultados web reales.
    */
-  async _fetchQuickWebContext(query, timeoutMs = 2600) {
-    const cleanQ = String(query || '').trim();
-    if (cleanQ.length < 4) return { contextText: '', sources: [] };
+  _decodeHtmlEntities(str = '') {
+    return String(str || '')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/&amp;/g, '&')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;|&apos;/g, "'")
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&nbsp;/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
 
-    const terms = cleanQ
-      .replace(/[¿?¡!"'(),.:;]/g, ' ')
-      .split(/\s+/)
-      .filter(w => w.length >= 3)
-      .slice(0, 8)
-      .join(' ');
-    if (!terms) return { contextText: '', sources: [] };
+  /**
+   * Búsqueda web real multi-fuente (Tavily opcional + DuckDuckGo Web HTML + Wikipedia ES/EN + DDG Instant Answer).
+   * Acepta un string o un arreglo de hasta 3 consultas contextualizadas.
+   */
+  async _searchWebReal(queriesOrString, timeoutMs = 3600) {
+    const rawList = Array.isArray(queriesOrString) ? queriesOrString : [queriesOrString];
+    const queries = [...new Set(
+      rawList
+        .map(q => String(q || '').replace(/[¿?¡!]/g, ' ').replace(/\s+/g, ' ').trim())
+        .filter(q => q.length >= 3)
+    )].slice(0, 2);
+
+    if (queries.length === 0) return { contextText: '', sources: [] };
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -2885,50 +2965,263 @@ Responde ÚNICAMENTE con un objeto JSON válido (sin markdown):
     const sources = [];
     const seenUrls = new Set();
 
+    const addSourceAndSnippet = (title, uri, snippetText, tag = 'Web') => {
+      const cleanSnippet = String(snippetText || '').replace(/\s+/g, ' ').trim();
+      const cleanTitle = String(title || 'Referencia Web').replace(/\s+/g, ' ').trim().slice(0, 120);
+      if (cleanSnippet && cleanSnippet.length >= 15) {
+        snippets.push(`• [${tag} · ${cleanTitle}]: ${cleanSnippet.slice(0, 460)}`);
+      }
+      if (uri && /^https?:\/\//i.test(uri) && !seenUrls.has(uri)) {
+        seenUrls.add(uri);
+        sources.push({ title: cleanTitle, uri });
+      }
+    };
+
     try {
-      const ddgPromise = fetch(
-        `https://api.duckduckgo.com/?q=${encodeURIComponent(terms)}&format=json&no_html=1&skip_disambig=1`,
-        { signal: controller.signal }
-      ).then(r => (r.ok ? r.json() : null)).catch(() => null);
+      const tasks = [];
 
-      const wikiPromise = fetch(
-        `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(terms)}&srlimit=3&utf8=1&format=json`,
-        { signal: controller.signal }
-      ).then(r => (r.ok ? r.json() : null)).catch(() => null);
-
-      const [ddg, wiki] = await Promise.all([ddgPromise, wikiPromise]);
-
-      if (ddg?.AbstractText) {
-        snippets.push(`• [Web]: ${ddg.AbstractText.slice(0, 500)}`);
-        if (ddg.AbstractURL && !seenUrls.has(ddg.AbstractURL)) {
-          seenUrls.add(ddg.AbstractURL);
-          sources.push({ title: ddg.Heading || 'Referencia Web', uri: ddg.AbstractURL });
-        }
+      // 1. Tavily API (opcional, gratis 1,000 req/mes si TAVILY_API_KEY está configurada)
+      if (config.TAVILY_API_KEY) {
+        tasks.push(
+          fetch('https://api.tavily.com/search', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              api_key: config.TAVILY_API_KEY,
+              query: queries[0],
+              search_depth: 'basic',
+              max_results: 4,
+              include_answer: true
+            }),
+            signal: controller.signal
+          }).then(async (r) => {
+            if (!r.ok) return;
+            const data = await r.json().catch(() => null);
+            if (data?.answer) {
+              addSourceAndSnippet('Síntesis Tavily', queries[0] ? `https://duckduckgo.com/?q=${encodeURIComponent(queries[0])}` : '', data.answer, 'Web');
+            }
+            if (Array.isArray(data?.results)) {
+              for (const item of data.results.slice(0, 4)) {
+                addSourceAndSnippet(item.title, item.url, item.content, 'Tavily');
+              }
+            }
+          }).catch(() => {})
+        );
       }
 
-      if (Array.isArray(wiki?.query?.search)) {
-        for (const hit of wiki.query.search.slice(0, 3)) {
-          const cleanSnippet = String(hit.snippet || '').replace(/<[^>]+>/g, '').trim();
-          const url = `https://en.wikipedia.org/wiki/${encodeURIComponent(String(hit.title || '').replace(/\s+/g, '_'))}`;
-          if (cleanSnippet) {
-            snippets.push(`• [${hit.title}]: ${cleanSnippet}`);
-          }
-          if (!seenUrls.has(url)) {
-            seenUrls.add(url);
-            sources.push({ title: hit.title, uri: url });
-          }
-        }
+      // 2. DuckDuckGo Web Search HTML real (sin API key, búsqueda web general completa)
+      for (const q of queries) {
+        tasks.push(
+          fetch(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(q)}`, {
+            headers: {
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
+              'Accept-Language': 'es,en;q=0.9'
+            },
+            signal: controller.signal
+          }).then(async (r) => {
+            if (!r.ok) return;
+            const html = await r.text().catch(() => '');
+            if (!html) return;
+            const linkRe = /<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
+            const snippetRe = /<(?:a|div)[^>]*class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/(?:a|div)>/gi;
+            const links = [];
+            let m;
+            while ((m = linkRe.exec(html)) !== null && links.length < 4) {
+              let rawHref = m[1] || '';
+              if (rawHref.startsWith('//')) rawHref = `https:${rawHref}`;
+              try {
+                const parsedUrl = new URL(rawHref, 'https://duckduckgo.com');
+                const uddg = parsedUrl.searchParams.get('uddg');
+                if (uddg) rawHref = decodeURIComponent(uddg);
+              } catch (_) {}
+              links.push({ url: rawHref, title: this._decodeHtmlEntities(m[2]) });
+            }
+            const snips = [];
+            while ((m = snippetRe.exec(html)) !== null && snips.length < 4) {
+              snips.push(this._decodeHtmlEntities(m[1]));
+            }
+            for (let i = 0; i < links.length; i++) {
+              addSourceAndSnippet(links[i].title, links[i].url, snips[i] || '', 'Web');
+            }
+          }).catch(() => {})
+        );
       }
+
+      // 3. Wikipedia ES + EN y DDG Instant Answer en paralelo sobre la consulta principal
+      const primaryQ = queries[0];
+      tasks.push(
+        fetch(
+          `https://api.duckduckgo.com/?q=${encodeURIComponent(primaryQ)}&format=json&no_html=1&skip_disambig=1`,
+          { signal: controller.signal }
+        ).then(r => (r.ok ? r.json() : null)).then(ddg => {
+          if (ddg?.AbstractText) {
+            addSourceAndSnippet(ddg.Heading || 'Resumen Web', ddg.AbstractURL || '', ddg.AbstractText, 'Instant');
+          }
+        }).catch(() => {})
+      );
+
+      for (const lang of ['es', 'en']) {
+        tasks.push(
+          fetch(
+            `https://${lang}.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(primaryQ)}&srlimit=2&utf8=1&format=json`,
+            { signal: controller.signal }
+          ).then(r => (r.ok ? r.json() : null)).then(wiki => {
+            if (!Array.isArray(wiki?.query?.search)) return;
+            for (const hit of wiki.query.search.slice(0, 2)) {
+              const cleanSnippet = this._decodeHtmlEntities(hit.snippet || '');
+              const url = `https://${lang}.wikipedia.org/wiki/${encodeURIComponent(String(hit.title || '').replace(/\s+/g, '_'))}`;
+              addSourceAndSnippet(hit.title, url, cleanSnippet, `Wikipedia ${lang.toUpperCase()}`);
+            }
+          }).catch(() => {})
+        );
+      }
+
+      await Promise.allSettled(tasks);
     } catch (_) {
     } finally {
       clearTimeout(timer);
     }
 
+    const uniqueSnippets = snippets.slice(0, 8);
     return {
-      contextText: snippets.length > 0
-        ? `\n\nREFERENCIAS WEB EN TIEMPO REAL (apoyo técnico complementario):\n${snippets.join('\n')}`
+      contextText: uniqueSnippets.length > 0
+        ? `\n\nDOSSIER DE INVESTIGACIÓN WEB EN TIEMPO REAL (úsalos para complementar/verificar y cita las fuentes):\n${uniqueSnippets.join('\n')}`
         : '',
-      sources: sources.slice(0, 4)
+      sources: sources.slice(0, 6)
+    };
+  }
+
+  /**
+   * Alias de compatibilidad hacia atrás para _searchWebReal.
+   */
+  async _fetchQuickWebContext(query, timeoutMs = 3000) {
+    return this._searchWebReal(query, timeoutMs);
+  }
+
+  /**
+   * Paso 1 del Bucle Agéntico (Investigación Contextual):
+   * Analiza en <2.5s la pregunta + pistas de la reunión, infiere el dominio real,
+   * detecta términos deformados por ASR y formula consultas web precisas en el idioma óptimo.
+   */
+  async _planContextualResearch({ question, contextBrief = '', timeBudgetMs = 2800 }) {
+    const cleanQ = String(question || '').trim();
+    const fallbackPlan = {
+      domain: 'General',
+      needsWebResearch: cleanQ.length >= 6,
+      missingFromTranscript: '',
+      asrHypotheses: [],
+      searchQueries: cleanQ ? [cleanQ.slice(0, 120)] : []
+    };
+    if (cleanQ.length < 4) return fallbackPlan;
+
+    let fastPool = [];
+    try {
+      fastPool = await modelRegistryService.getModelsForRole('live_fast', { maxCount: 2 });
+    } catch (_) {}
+    if (!fastPool || fastPool.length === 0) {
+      fastPool = this.getExecutiveModels().filter(m => m.provider === 'groq' || m.provider === 'cerebras').slice(0, 2);
+    }
+
+    const plannerPrompt = `Eres un Investigador Contextual de Élite. Analiza la pregunta y las pistas de la reunión para planificar una búsqueda en internet ultra-precisa ANTES de responder.
+
+CONTEXTO BREVE DE LA REUNIÓN:
+${String(contextBrief || 'Sin contexto adicional').slice(0, 3200)}
+
+PREGUNTA DEL USUARIO:
+"${cleanQ}"
+
+INSTRUCCIONES:
+1. Infere el dominio real de la reunión (ej. logística/transporte, telecomunicaciones GPON/IPTV, videovigilancia, finanzas, software, etc.).
+2. Si un nombre, marca o concepto clave en la pregunta NO aparece definido en el contexto O parece distorsionado fonéticamente por reconocimiento de voz (ASR), propón de 1 a 3 hipótesis fonéticas/contextuales plausibles (ej. si el audio en inglés dice "THE ERISH IS NOW ON THE TRANSPORT" y "$15.000", piensa en términos reales parecidos como "The Iris", "The Irish", sistemas/servicios de transporte, etc.).
+3. Genera 1 a 2 consultas de búsqueda web cortas (4 a 9 palabras), combinando el concepto + pistas del dominio (usa inglés si las frases clave del audio están en inglés).
+
+Responde ÚNICAMENTE con un objeto JSON válido (sin markdown):
+{
+  "domain": "dominio real inferido",
+  "needsWebResearch": true,
+  "missingFromTranscript": "qué dato o definición falta o tiene ruido ASR",
+  "asrHypotheses": ["posible término real 1", "posible término real 2"],
+  "searchQueries": ["consulta web contextual 1", "consulta web alternativa 2"]
+}`;
+
+    const startedAt = Date.now();
+    for (const m of fastPool) {
+      const rem = timeBudgetMs - (Date.now() - startedAt);
+      if (rem < 1100) break;
+      const timeout = Math.max(1000, Math.min(2600, rem));
+      const callStart = Date.now();
+      try {
+        let raw = null;
+        if (m.provider === 'groq' && config.GROQ_API_KEY) {
+          raw = await this.callGroq(plannerPrompt, 'Responde estrictamente en JSON válido.', m.model, timeout);
+        } else if (m.provider === 'cerebras' && config.CEREBRAS_API_KEY) {
+          raw = await this.callCerebras(plannerPrompt, 'Responde estrictamente en JSON válido.', m.model, timeout);
+        } else if (m.provider === 'gemini' && config.GEMINI_API_KEY) {
+          raw = await this.callGeminiText(plannerPrompt, 'Responde estrictamente en JSON válido.', m.model, { timeoutMs: timeout });
+        } else if (m.provider === 'openrouter' && config.OPENROUTER_API_KEY) {
+          raw = await this.callOpenRouter(plannerPrompt, 'Responde estrictamente en JSON válido.', m.model, timeout);
+        }
+        const parsed = this._extractRawJsonObject(raw || '');
+        if (parsed && typeof parsed === 'object') {
+          modelRegistryService.recordSuccess(m.provider, m.model, Date.now() - callStart);
+          const queries = Array.isArray(parsed.searchQueries)
+            ? parsed.searchQueries.map(q => String(q || '').trim()).filter(q => q.length >= 3).slice(0, 2)
+            : [];
+          return {
+            domain: String(parsed.domain || 'General').trim(),
+            needsWebResearch: parsed.needsWebResearch !== false,
+            missingFromTranscript: String(parsed.missingFromTranscript || '').trim(),
+            asrHypotheses: Array.isArray(parsed.asrHypotheses)
+              ? parsed.asrHypotheses.map(h => String(h || '').trim()).filter(Boolean).slice(0, 3)
+              : [],
+            searchQueries: queries.length > 0 ? queries : fallbackPlan.searchQueries
+          };
+        }
+      } catch (err) {
+        modelRegistryService.recordFailure(m.provider, m.model, err.message);
+      }
+    }
+    return fallbackPlan;
+  }
+
+  /**
+   * Ejecuta Planificación Contextual + Búsqueda Web Real en paralelo/cascada rápida (~3-5.5s),
+   * devolviendo un dossier listo para inyectar a Gemini, Groq, Cerebras u OpenRouter.
+   */
+  async _buildContextualResearchDossier({ question, contextBrief = '', timeBudgetMs = 6200 }) {
+    const startedAt = Date.now();
+    const plan = await this._planContextualResearch({
+      question,
+      contextBrief,
+      timeBudgetMs: Math.min(2800, Math.floor(timeBudgetMs * 0.45))
+    });
+
+    const rem = timeBudgetMs - (Date.now() - startedAt);
+    let webRes = { contextText: '', sources: [] };
+    if (plan.needsWebResearch && plan.searchQueries.length > 0 && rem >= 1500) {
+      webRes = await this._searchWebReal(plan.searchQueries, Math.min(3500, rem));
+    }
+
+    const parts = [];
+    if (plan.domain && plan.domain !== 'General') {
+      parts.push(`Dominio contextual detectado: ${plan.domain}`);
+    }
+    if (plan.missingFromTranscript) {
+      parts.push(`Vacío o posible ruido ASR detectado: ${plan.missingFromTranscript}`);
+    }
+    if (plan.asrHypotheses && plan.asrHypotheses.length > 0) {
+      parts.push(`Hipótesis fonéticas/contextuales a evaluar: ${plan.asrHypotheses.join(' | ')}`);
+    }
+    if (webRes.contextText) {
+      parts.push(webRes.contextText.trim());
+    }
+
+    return {
+      plan,
+      webSources: Array.isArray(webRes.sources) ? webRes.sources : [],
+      dossierBlock: parts.length > 0
+        ? `\nDOSSIER DE INTELIGENCIA E INVESTIGACIÓN CONTEXTUAL:\n${parts.join('\n')}\n`
+        : ''
     };
   }
   /**
@@ -2941,6 +3234,7 @@ Responde ÚNICAMENTE con un objeto JSON válido (sin markdown):
     notesList = [],
     history = [],
     financeBrief = '',
+    researchDossier = '',
     persona = 'second_brain',
     maxTotalTranscriptChars = 260000,
     maxMeetingsWithTranscript = 12,
@@ -3063,22 +3357,22 @@ ${meetingsContext || 'No hay reuniones registradas aún.'}
 
 LIBRETAS Y NOTAS CANVAS (${recentNotes.length}):
 ${notesContext || 'No hay libretas registradas aún.'}
-${recentHistory ? `\nHISTORIAL RECIENTE DE ESTA CONVERSACIÓN:\n${recentHistory}\n` : ''}
+${recentHistory ? `\nHISTORIAL RECIENTE DE ESTA CONVERSACIÓN:\n${recentHistory}\n` : ''}${researchDossier ? `\n${researchDossier}\n` : ''}
 CONSULTA ACTUAL DE CÉSAR:
 "${question}"
 
-ESTÁNDAR OBLIGATORIO DE EXCELENCIA (PRIMER NIVEL MUNDIAL):
-1. LECTURA EXHAUSTIVA DE TRANSCRIPCIONES: Analiza en profundidad las TRANSCRIPCIONES REALES palabra por palabra, no solo el resumen. Rescata cifras exactas, nombres, requisitos, condiciones técnicas, plazos, matices, advertencias y acuerdos que se mencionaron en las sesiones. Las transcripciones pueden estar en inglés u otro idioma, o contener ruido del reconocimiento de voz (frases inconexas o repetidas): compréndelas en su idioma original, ignora el ruido, traduce las citas relevantes y responde SIEMPRE en español.
-2. TRAZABILIDAD EXACTA: Cita SIEMPRE el título y fecha de cada reunión o libreta (y "[Material de apoyo: Título]" si usas diapositivas/PDF/video adjunto) de donde obtuviste cada dato. Si un mismo tema se trató en varios días, intégralo cronológicamente indicando qué se dijo en cada jornada.
-3. CERO ALUCINACIONES Y CERO PREMISAS FALSAS O COMBINADAS: Si un dato, cifra, cita o confirmación NO aparece en las transcripciones ni notas, decláralo con total honestidad. PROHIBIDO inventar citas ("En la reunión se dijo...") y PROHIBIDO validar o inventar flujos híbridos para complacer una pregunta que mezcla protocolos distintos (ej. si preguntan por señalización SIP "antes" del multicast IPTV, aclara desde la primera línea que SIP corresponde a VoIP/telefonía y el video multicast IPTV usa IGMP/IGMPv2, nunca SIP INVITE / 180 Ringing).
-4. DECODIFICACIÓN TRANSPARENTE DE AUDIO ASR ANTIGUO: Si una grabación previa tiene errores fonéticos evidentes en contexto técnico (ej. "118 ringings"→"180 Ringing", "RTD/RTD-PP"→"RTP/RTCP", "IGF link"→"IGMP Leave", "PicoLT"→"OLT", "Fasting/bus"→"Fast Leave"), NO descartes la grabación como "no usable"; rescata TODOS los procedimientos, umbrales y advertencias reales presentes e indica con honestidad "(reconstruido de audio ASR)" cuando aclares un término deformado.
-5. APOYO CON BÚSQUEDA EN INTERNET (GOOGLE SEARCH): Si la consulta involucra dudas técnicas, normativa, especificaciones de software/hardware, conceptos de capacitación/certificación, preguntas de examen o información que no quedó 100% detallada en la transcripción (o tiene posibles errores fonéticos de audio), USA BÚSQUEDA WEB en tiempo real para verificar, complementar y garantizar una respuesta 100% exacta y actualizada.
-6. SEPARACIÓN CLARA DE FUENTES: Cuando combines datos de las grabaciones con verificación externa, distingue explícitamente:
-   - **Según tus transcripciones / notas:** (con citas de reunión y fecha)
-   - **Verificación / complemento en internet:** (solo cuando hayas verificado o ampliado con conocimiento técnico oficial o búsqueda web)
-7. PREGUNTAS DE EVALUACIÓN O OPCIÓN MÚLTIPLE: Si César formula una pregunta tipo examen o de selección múltiple, inicia de inmediato con **Respuesta correcta: [Letra]. [Texto]**, justifícala con el pasaje correspondiente de la transcripción y explica brevemente por qué las demás opciones son incorrectas (verificando técnicamente si hace falta).
-8. FINANZAS PERSONALES (si la pregunta involucra cuentas/deudas/inversiones personales en Costa Rica): Aplica rigor de CFO (priorizar liquidación de deuda cara como Wink Crédito al 32% anual en CRC, proteger liquidez operativa y evaluar CDPs o fondos a la vista de Banco Popular / BAC).
-9. CALIDAD DE REDACCIÓN: Responde en español claro, profundo, estructurado y accionable (usando subtítulos breves, viñetas, tablas y negritas cuando faciliten la lectura). Sin relleno genérico ni disculpas robóticas.`;
+ESTÁNDAR OBLIGATORIO DE EXCELENCIA (PRIMER NIVEL MUNDIAL — RESPUESTA EN 3 CAPAS):
+1. LECTURA EXHAUSTIVA Y TRAZABILIDAD: Analiza las TRANSCRIPCIONES REALES, material adjunto y libretas palabra por palabra. Cita SIEMPRE el título y fecha de cada reunión (y "[Material de apoyo: Título]" si aplica). Comprende audio en inglés u otro idioma ignorando bucles o relleno del resumen en vivo, y responde SIEMPRE en español.
+2. CERO INVENCIONES Y CERO PREMISAS MEZCLADAS: PROHIBIDO inventar citas ("En la reunión se dijo...") o validar preguntas que mezclan protocolos incompatibles (ej. aclarar desde la primera línea que SIP es VoIP y el video multicast IPTV usa IGMP/IGMPv2).
+3. ANÁLISIS CONTEXTUAL E HIPÓTESIS FONÉTICAS (SI FALTA INFORMACIÓN O HAY RUIDO ASR): Si un concepto, nombre o término preguntado NO quedó definido en la reunión o suena deformado por reconocimiento de voz (ASR), NO te frenes diciendo simplemente "no puedo definirlo". Analiza las pistas reales del entorno (idioma del audio, montos/cifras, vocabulario técnico cercano y el dominio real de la sesión) y plantea las interpretaciones más probables indicando explícitamente "(hipótesis contextual / posible error fonético ASR)" o "(reconstruido de audio ASR)".
+4. INVESTIGACIÓN ACTIVA Y MEJOR RESPUESTA EN INTERNET (OBLIGATORIO ANTE VACÍOS): Cuando la transcripción no tenga la respuesta completa o un término no aparezca explicado, USA el DOSSIER DE INVESTIGACIÓN WEB y/o tu búsqueda web en tiempo real (Google Search) para encontrar y entregar la MEJOR explicación, definición, causa probable o solución aplicada al contexto de la reunión.
+5. SEPARACIÓN TRANSPARENTE EN 3 CAPAS (cuando aplique):
+   - **1. Confirmado en tus transcripciones / notas:** (solo hechos verificables y citas literales)
+   - **2. Lectura contextual e hipótesis (vacíos o ruido ASR):** (inferencias razonadas según el contexto de la reunión)
+   - **3. Mejor respuesta investigada / verificación en internet:** (explicación sólida de la web/estándar técnico aplicada al caso, citando fuentes)
+6. PREGUNTAS DE EVALUACIÓN O OPCIÓN MÚLTIPLE: Si César formula una pregunta tipo examen o de selección múltiple, inicia de inmediato con **Respuesta correcta: [Letra]. [Texto]**, justifícala con la transcripción y explica por qué las demás opciones son incorrectas.
+7. FINANZAS PERSONALES (si la pregunta involucra cuentas/deudas/inversiones en Costa Rica): Aplica rigor de CFO (priorizar liquidación de deuda cara como Wink Crédito al 32% anual en CRC, proteger liquidez operativa y evaluar CDPs o fondos a la vista de Banco Popular / BAC).
+8. CALIDAD DE REDACCIÓN: Responde en español claro, profundo, estructurado y accionable (subtítulos breves, viñetas, tablas y negritas). Sin relleno genérico ni disculpas robóticas.`;
 
     return {
       prompt,
@@ -3125,7 +3419,25 @@ ESTÁNDAR OBLIGATORIO DE EXCELENCIA (PRIMER NIVEL MUNDIAL):
       timeBudgetMs = 42000
     } = options || {};
 
+    const startedAt = Date.now();
+    const totalBudgetMs = Math.max(12000, Number(timeBudgetMs) || 42000);
     const rankedMeetings = this._rankMeetingsForQuestion(meetingsList || [], question, history);
+
+    // Construir resumen compacto de contexto para planificar investigación web contextual ANTES de razonar
+    const contextBrief = rankedMeetings.slice(0, 3).map((r, i) => {
+      const m = r.meeting;
+      const matNames = Array.isArray(m.supportMaterials) && m.supportMaterials.length > 0
+        ? `Materiales: ${m.supportMaterials.map(sm => sm.title).filter(Boolean).join(', ')}`
+        : '';
+      const snippet = r.cleanTranscript ? this.buildSmartTranscriptContext(r.cleanTranscript, question, 1400) : '';
+      return `Reunión #${i + 1}: "${m.title || 'Sin título'}" (${r.dateInfo.formatted})\nTemas: ${(m.keyTopics || []).join(', ')}\nResumen: ${m.summary || ''}\n${matNames}\nExtracto: ${snippet}`;
+    }).join('\n---\n');
+
+    const research = await this._buildContextualResearchDossier({
+      question,
+      contextBrief,
+      timeBudgetMs: Math.min(6200, Math.floor(totalBudgetMs * 0.18))
+    });
 
     const fullBuilt = this._buildSecondBrainPrompt({
       question,
@@ -3133,6 +3445,7 @@ ESTÁNDAR OBLIGATORIO DE EXCELENCIA (PRIMER NIVEL MUNDIAL):
       notesList,
       history,
       financeBrief,
+      researchDossier: research.dossierBlock,
       persona,
       maxTotalTranscriptChars: 260000,
       maxMeetingsWithTranscript: 12,
@@ -3146,6 +3459,7 @@ ESTÁNDAR OBLIGATORIO DE EXCELENCIA (PRIMER NIVEL MUNDIAL):
       notesList,
       history,
       financeBrief,
+      researchDossier: research.dossierBlock,
       persona,
       maxTotalTranscriptChars: 32000,
       maxMeetingsWithTranscript: 6,
@@ -3154,6 +3468,7 @@ ESTÁNDAR OBLIGATORIO DE EXCELENCIA (PRIMER NIVEL MUNDIAL):
     });
 
     const localFallback = this._buildLocalTranscriptFallback(question, rankedMeetings);
+    const remainingForQuery = Math.max(10000, totalBudgetMs - (Date.now() - startedAt));
 
     const result = await this._runLongContextQuery(
       fullBuilt.prompt,
@@ -3162,9 +3477,10 @@ ESTÁNDAR OBLIGATORIO DE EXCELENCIA (PRIMER NIVEL MUNDIAL):
       {
         useGoogleSearch: true,
         preferWebSearch: true,
-        webSearchQuery: question,
+        webSearchQuery: research.plan?.searchQueries?.[0] || question,
+        preloadedWebSources: research.webSources,
         returnMeta: true,
-        timeBudgetMs: Math.max(12000, Number(timeBudgetMs) || 42000)
+        timeBudgetMs: remainingForQuery
       }
     );
 
@@ -3195,6 +3511,7 @@ ESTÁNDAR OBLIGATORIO DE EXCELENCIA (PRIMER NIVEL MUNDIAL):
     transcript = '',
     supportMaterials = [],
     relatedMeetingsContext = '',
+    researchDossier = '',
     history = [],
     maxTranscriptChars = 55000
   }) {
@@ -3243,15 +3560,19 @@ ${userNotes ? `- NOTAS DEL USUARIO:\n${userNotes}\n` : ''}
 ${transcriptContext}
 """
 ${materialsContext ? `\nMATERIAL DE APOYO VISUAL ADJUNTO DE ESTA SESIÓN (PDFs, diapositivas, videos de YouTube y enlaces analizados por IA):\n"""\n${materialsContext}\n"""\n` : ''}${relatedMeetingsContext ? `\nOTRAS GRABACIONES RELACIONADAS DEL HISTORIAL (úsalas si el tema consultado no se vio en la sesión actual; cita siempre título y fecha exactos):\n${relatedMeetingsContext}\n` : ''}
-${recentHistory ? `HISTORIAL RECIENTE:\n${recentHistory}\n` : ''}PREGUNTA DEL USUARIO:
+${recentHistory ? `HISTORIAL RECIENTE:\n${recentHistory}\n` : ''}${researchDossier ? `\n${researchDossier}\n` : ''}PREGUNTA DEL USUARIO:
 "${question}"
 
 INSTRUCCIONES:
-1. Responde directo, claro y SIEMPRE en español (si la transcripción está en inglés u otro idioma, tradúcela y cita con fidelidad).
-2. CERO INVENCIONES Y CERO PREMISAS FALSAS: Si un dato no aparece en esta sesión ni en el material visual adjunto, dilo con honestidad. PROHIBIDO aceptar premisas técnicas mezcladas o erróneas para complacer la pregunta (ej. jamás inventes que un STB de IPTV multicast hace "SIP REGISTER / INVITE / 180 Ringing" antes de IGMP; separa ambos protocolos desde la primera línea).
-3. DECODIFICACIÓN TRANSPARENTE DE AUDIO ASR ANTIGUO: Si la transcripción proviene de una grabación previa con ruido fonético (ej. "118 ringings"→"180 Ringing", "RTD/RTD-PP"→"RTP/RTCP", "IGF link"→"IGMP Leave", "PicoLT"→"OLT", "Fasting/bus"→"Fast Leave"), NO te rindas diciendo que "no es usable": extrae TODOS los procedimientos, umbrales y advertencias reales presentes aclarando con "(ASR)" cualquier término reconstruido, y contrástalos con el material visual adjunto (PDFs/diapositivas/videos) citando "[Material de apoyo: Título]".
+1. Responde directo, claro y SIEMPRE en español (si la transcripción está en inglés u otro idioma, tradúcela y cita con fidelidad; ignora frases de relleno del resumen automático si no están respaldadas por la transcripción).
+2. CERO INVENCIONES Y CERO PREMISAS FALSAS: PROHIBIDO inventar citas ("en la sesión dijeron...") o aceptar premisas técnicas mezcladas (ej. aclarar desde la primera línea que SIP es VoIP y el video multicast IPTV usa IGMP/IGMPv2).
+3. ANÁLISIS CONTEXTUAL Y DECODIFICACIÓN ASR: Si un término o concepto no quedó definido o tiene ruido fonético ASR (ej. "118 ringings"→"180 Ringing", "PicoLT"→"OLT", o nombres propios/técnicos deformados), NO te limites a decir que "no es usable": deduce las pistas del entorno (idioma, cifras, tema) y propón las interpretaciones más probables aclarando con "(hipótesis contextual / ASR)", contrastando también con "[Material de apoyo: Título]".
 4. CRUCE CON OTRAS SESIONES: Si se incluye el bloque OTRAS GRABACIONES RELACIONADAS porque el tema sí se vio en otra reunión del historial, indícalo al inicio ("Esto no se vio en esta sesión, pero sí consta en [Título] ([Fecha]):") y responde con base en esos pasajes.
-5. VERIFICACIÓN TÉCNICA Y FORMATO: Verifica técnicamente (y con búsqueda web cuando esté disponible) cualquier detalle incompleto o de examen. En preguntas de opción múltiple abre con **Respuesta correcta: [Letra]. [Texto]** y explica por qué las demás opciones son incorrectas. Distingue siempre entre **Según la transcripción / material adjunto** y **Verificación técnica oficial**.
+5. INVESTIGACIÓN WEB OBLIGATORIA ANTE VACÍOS Y FORMATO EN 3 CAPAS: Cuando la grabación no contenga la explicación completa, usa el DOSSIER DE INVESTIGACIÓN WEB y/o Google Search para entregar la mejor respuesta fundamentada de acuerdo con el contexto de la reunión, distinguiendo siempre:
+   - **1. Según la transcripción / material adjunto:**
+   - **2. Lectura contextual e hipótesis (si hay vacíos o ruido ASR):**
+   - **3. Mejor respuesta investigada / verificación técnica:** (con citas de fuentes web)
+   En preguntas de opción múltiple abre con **Respuesta correcta: [Letra]. [Texto]** y explica por qué las demás opciones son incorrectas.
 `;
   }
 
@@ -3271,7 +3592,24 @@ INSTRUCCIONES:
       throw new Error('Pregunta requerida');
     }
 
-    const baseArgs = { mode: 'live', question, title, summary, keyTopics, keyDecisions, actionItems, proactiveAdvice, userNotes, transcript, history };
+    const startedAt = Date.now();
+    const contextBrief = `Sesión en vivo: "${title}"\nTemas: ${(keyTopics || []).join(', ')}\nResumen: ${summary}\nExtracto: ${this.buildSmartTranscriptContext(transcript, question, 1800)}`;
+    const research = await this._buildContextualResearchDossier({ question, contextBrief, timeBudgetMs: 5500 });
+
+    const baseArgs = {
+      mode: 'live',
+      question,
+      title,
+      summary,
+      keyTopics,
+      keyDecisions,
+      actionItems,
+      proactiveAdvice,
+      userNotes,
+      transcript,
+      researchDossier: research.dossierBlock,
+      history
+    };
     const fullPrompt = this._buildSessionQueryPrompt({ ...baseArgs, maxTranscriptChars: 240000 });
     const compactPrompt = this._buildSessionQueryPrompt({ ...baseArgs, maxTranscriptChars: 32000 });
 
@@ -3279,7 +3617,14 @@ INSTRUCCIONES:
       fullPrompt,
       summary || 'Sesión activa en curso.',
       compactPrompt,
-      { useGoogleSearch: true, preferWebSearch: true, webSearchQuery: question, returnMeta: true, timeBudgetMs: 40000 }
+      {
+        useGoogleSearch: true,
+        preferWebSearch: true,
+        webSearchQuery: research.plan?.searchQueries?.[0] || question,
+        preloadedWebSources: research.webSources,
+        returnMeta: true,
+        timeBudgetMs: Math.max(12000, 40000 - (Date.now() - startedAt))
+      }
     );
   }
 
@@ -3288,6 +3633,7 @@ INSTRUCCIONES:
       useGoogleSearch = false,
       preferWebSearch = false,
       webSearchQuery = '',
+      preloadedWebSources = [],
       returnMeta = false,
       timeBudgetMs = 42000
     } = options;
@@ -3295,6 +3641,17 @@ INSTRUCCIONES:
     const getRemainingMs = () => timeBudgetMs - (Date.now() - startedAt);
     let groqOrSmallPrompt = compactPrompt || prompt;
     let fallbackWebCache = null;
+
+    const mergeSources = (extraSources = []) => {
+      const seen = new Set();
+      const out = [];
+      for (const s of [...(Array.isArray(preloadedWebSources) ? preloadedWebSources : []), ...(Array.isArray(extraSources) ? extraSources : [])]) {
+        if (!s || !s.uri || seen.has(s.uri)) continue;
+        seen.add(s.uri);
+        out.push(s);
+      }
+      return out.slice(0, 6);
+    };
 
     // Obtener los mejores modelos activos del registro dinámico para análisis profundo (saltando caídos/429 en 0 ms)
     const rankedDeep = await modelRegistryService.getModelsForRole('deep_analysis', { maxCount: 10 });
@@ -3343,11 +3700,15 @@ INSTRUCCIONES:
 
     const getWebSupplement = async () => {
       if (fallbackWebCache !== null) return fallbackWebCache;
+      if (Array.isArray(preloadedWebSources) && preloadedWebSources.length > 0) {
+        fallbackWebCache = { contextText: '', sources: preloadedWebSources };
+        return fallbackWebCache;
+      }
       if (!useGoogleSearch || !webSearchQuery || getRemainingMs() < 8000) {
         fallbackWebCache = { contextText: '', sources: [] };
         return fallbackWebCache;
       }
-      fallbackWebCache = await this._fetchQuickWebContext(webSearchQuery, 2600);
+      fallbackWebCache = await this._searchWebReal(webSearchQuery, 3000);
       if (fallbackWebCache.contextText) {
         groqOrSmallPrompt = `${groqOrSmallPrompt}${fallbackWebCache.contextText}`;
       }
@@ -3371,11 +3732,12 @@ INSTRUCCIONES:
             });
             if (res?.text) {
               modelRegistryService.recordSuccess(provider, model, Date.now() - callStart);
+              const combinedSources = mergeSources(res.sources || []);
               return await wrapResult(res.text, {
                 model,
                 provider: 'gemini',
-                grounded: Boolean(res.grounded),
-                sources: res.sources || []
+                grounded: Boolean(res.grounded || combinedSources.length > 0),
+                sources: combinedSources
               });
             }
           } catch (gErr) {
@@ -3390,11 +3752,12 @@ INSTRUCCIONES:
               });
               if (resPlain?.text) {
                 modelRegistryService.recordSuccess(provider, model, Date.now() - callStart);
+                const combinedSources = mergeSources([]);
                 return await wrapResult(resPlain.text, {
                   model,
                   provider: 'gemini',
-                  grounded: false,
-                  sources: []
+                  grounded: combinedSources.length > 0,
+                  sources: combinedSources
                 });
               }
             } else {
@@ -3406,17 +3769,18 @@ INSTRUCCIONES:
           const groqTimeout = Math.min(16000, Math.max(5000, getRemainingMs() - 1000));
           const ans = await this.callGroq(
             groqOrSmallPrompt,
-            'Eres un asistente ejecutivo y técnico de primer nivel mundial. Analiza las transcripciones con máximo rigor y nunca inventes citas falsas.',
+            'Eres un asistente ejecutivo y técnico de primer nivel mundial. Analiza las transcripciones con máximo rigor, jamás inventes citas, y usa el dossier web para dar siempre la mejor respuesta fundamentada.',
             model,
             groqTimeout
           );
           if (ans) {
             modelRegistryService.recordSuccess(provider, model, Date.now() - callStart);
+            const combinedSources = mergeSources(web.sources);
             return await wrapResult(ans, {
               model,
               provider: 'groq',
-              grounded: web.sources.length > 0,
-              sources: web.sources
+              grounded: combinedSources.length > 0,
+              sources: combinedSources
             });
           }
         } else if (provider === 'cerebras' && config.CEREBRAS_API_KEY) {
@@ -3424,17 +3788,18 @@ INSTRUCCIONES:
           const cerTimeout = Math.min(14000, Math.max(5000, getRemainingMs() - 1000));
           const ans = await this.callCerebras(
             groqOrSmallPrompt,
-            'Eres un asistente ejecutivo y técnico de primer nivel mundial. Analiza las transcripciones con máximo rigor y nunca inventes citas falsas.',
+            'Eres un asistente ejecutivo y técnico de primer nivel mundial. Analiza las transcripciones con máximo rigor, jamás inventes citas, y usa el dossier web para dar siempre la mejor respuesta fundamentada.',
             model,
             cerTimeout
           );
           if (ans) {
             modelRegistryService.recordSuccess(provider, model, Date.now() - callStart);
+            const combinedSources = mergeSources(web.sources);
             return await wrapResult(ans, {
               model,
               provider: 'cerebras',
-              grounded: web.sources.length > 0,
-              sources: web.sources
+              grounded: combinedSources.length > 0,
+              sources: combinedSources
             });
           }
         } else if (provider === 'openrouter' && config.OPENROUTER_API_KEY) {
@@ -3442,17 +3807,18 @@ INSTRUCCIONES:
           const orTimeout = Math.min(16000, Math.max(5000, getRemainingMs() - 1000));
           const ans = await this.callOpenRouter(
             groqOrSmallPrompt,
-            'Eres un asistente ejecutivo y técnico de primer nivel mundial. Analiza las transcripciones con máximo rigor y nunca inventes citas falsas.',
+            'Eres un asistente ejecutivo y técnico de primer nivel mundial. Analiza las transcripciones con máximo rigor, jamás inventes citas, y usa el dossier web para dar siempre la mejor respuesta fundamentada.',
             model,
             orTimeout
           );
           if (ans) {
             modelRegistryService.recordSuccess(provider, model, Date.now() - callStart);
+            const combinedSources = mergeSources(web.sources);
             return await wrapResult(ans, {
               model,
               provider: 'openrouter',
-              grounded: web.sources.length > 0,
-              sources: web.sources
+              grounded: combinedSources.length > 0,
+              sources: combinedSources
             });
           }
         }
@@ -3471,6 +3837,7 @@ INSTRUCCIONES:
   async askMeeting(question, meeting, history = [], otherMeetings = []) {
     if (!meeting) throw new Error('Se requiere información de la reunión');
 
+    const startedAt = Date.now();
     const title = meeting.title || 'Reunión sin título';
     const date = meeting.createdAt || meeting.date || 'Fecha no registrada';
     const summary = meeting.summary || 'Sin resumen registrado';
@@ -3514,6 +3881,12 @@ INSTRUCCIONES:
       }).join('\n\n');
     };
 
+    const matNames = Array.isArray(meeting.supportMaterials) && meeting.supportMaterials.length > 0
+      ? `Materiales: ${meeting.supportMaterials.map(sm => sm.title).filter(Boolean).join(', ')}`
+      : '';
+    const contextBrief = `Sesión: "${title}" (${date})\nTemas: ${(meeting.keyTopics || []).join(', ')}\nResumen: ${summary}\n${matNames}\nExtracto: ${this.buildSmartTranscriptContext(meeting.transcript || '', question, 1800)}`;
+    const research = await this._buildContextualResearchDossier({ question, contextBrief, timeBudgetMs: 6000 });
+
     const baseArgs = {
       mode: 'archive',
       question,
@@ -3526,6 +3899,7 @@ INSTRUCCIONES:
       proactiveAdvice: meeting.proactiveAdvice || [],
       transcript: meeting.transcript || 'Transcripción no disponible',
       supportMaterials: Array.isArray(meeting.supportMaterials) ? meeting.supportMaterials : [],
+      researchDossier: research.dossierBlock,
       history: Array.isArray(history) ? history : []
     };
 
@@ -3544,7 +3918,14 @@ INSTRUCCIONES:
       fullPrompt,
       `He revisado el registro de "${title}". Sobre tu consulta: ${summary}`,
       compactPrompt,
-      { useGoogleSearch: true, preferWebSearch: true, webSearchQuery: question, returnMeta: true, timeBudgetMs: 42000 }
+      {
+        useGoogleSearch: true,
+        preferWebSearch: true,
+        webSearchQuery: research.plan?.searchQueries?.[0] || question,
+        preloadedWebSources: research.webSources,
+        returnMeta: true,
+        timeBudgetMs: Math.max(12000, 42000 - (Date.now() - startedAt))
+      }
     );
   }
 
