@@ -314,7 +314,7 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
       const hasContent = Boolean(snap && ((snap.transcript || '').trim().length > 20 || (snap.summary || '').trim().length > 20));
       const isSameDaySession = lastActiveTime > 0 && (Date.now() - lastActiveTime < 12 * 3600 * 1000);
 
-      if ((res?.hasUnfinalized || hasContent) && isSameDaySession && !autoResumeTriggeredRef.current && !isRecordingRef.current) {
+      if ((res?.hasUnfinalized || hasContent) && isSameDaySession && !autoResumeTriggeredRef.current && !isRecordingRef.current && audioSourceRef.current === 'mic') {
         autoResumeTriggeredRef.current = true;
         handleResumeUnfinalized();
         return;
@@ -1242,15 +1242,22 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
       throw new Error('Tu navegador o dispositivo no soporta captura de audio del sistema.');
     }
     const displayStream = await navigator.mediaDevices.getDisplayMedia({
-      video: true,
+      video: {
+        frameRate: { ideal: 1, max: 5 },
+        width: { ideal: 320 },
+        height: { ideal: 180 }
+      },
       audio: {
         echoCancellation: false,
         noiseSuppression: false,
         autoGainControl: false
-      }
+      },
+      systemAudio: 'include'
     });
-    // Descartar video inmediatamente para evitar consumo innecesario; conservamos solo audio digital limpio
-    displayStream.getVideoTracks().forEach(t => t.stop());
+    // IMPORTANTE en Chrome/Opera Windows: NO llamar track.stop() en video porque mata el stream de audio del sistema.
+    // Solo deshabilitamos la captura de frames (enabled = false) y detenemos los tracks al finalizar.
+    const videoTracks = displayStream.getVideoTracks();
+    videoTracks.forEach(t => { t.enabled = false; });
     const audioTracks = displayStream.getAudioTracks();
     if (audioTracks.length === 0) {
       displayStream.getTracks().forEach(t => t.stop());
@@ -1258,6 +1265,7 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
     }
     const audioOnlyStream = new MediaStream(audioTracks);
     audioOnlyStream._isSystemAudio = true;
+    audioOnlyStream._companionVideoTracks = videoTracks;
     const label = audioTracks[0]?.label || 'Audio del Sistema / Pestaña';
     return { stream: audioOnlyStream, label };
   };
@@ -1265,11 +1273,13 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
   const stopAllCaptureStreams = () => {
     stopDirectTrackProcessors();
     if (activeStreamRef.current) {
+      try { activeStreamRef.current._companionVideoTracks?.forEach(t => t.stop()); } catch (_) {}
       try { activeStreamRef.current.getTracks().forEach(t => t.stop()); } catch (_) {}
       activeStreamRef.current = null;
     }
     if (extraStreamsRef.current && extraStreamsRef.current.length > 0) {
       for (const s of extraStreamsRef.current) {
+        try { s._companionVideoTracks?.forEach(t => t.stop()); } catch (_) {}
         try { s.getTracks().forEach(t => t.stop()); } catch (_) {}
       }
       extraStreamsRef.current = [];
@@ -1869,6 +1879,7 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
 
   const handleDiscardUnfinalized = async () => {
     await clearEmergencyRecording();
+    try { localStorage.removeItem('proactur_live_snapshot_backup'); } catch (_) {}
     setHasRecoverableAudio(false);
   };
 
@@ -2717,6 +2728,10 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
                           <button
                             type="button"
                             onClick={() => {
+                              fullTranscriptRef.current = '';
+                              speechDeltaRef.current = '';
+                              setLiveTranscript('');
+                              setLiveInterim('');
                               setLiveSummary('');
                               setLiveTopics([]);
                               setLiveDecisions([]);
@@ -2724,12 +2739,14 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
                               setLiveAdvice([]);
                               stateRef.current = {
                                 ...stateRef.current,
+                                transcript: '',
                                 summary: '',
                                 topics: [],
                                 decisions: [],
                                 actionItems: [],
                                 advice: []
                               };
+                              try { localStorage.removeItem('proactur_live_snapshot_backup'); } catch (_) {}
                             }}
                             className="px-2 py-0.5 rounded-lg text-[10px] font-bold bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition-colors"
                             title="Limpiar el resumen actual para regenerar desde lo más reciente"
