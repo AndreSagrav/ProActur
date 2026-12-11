@@ -1036,7 +1036,8 @@ router.post('/meetings/:id/ask', async (req, res) => {
       return res.status(404).json({ error: 'Reunión no encontrada' });
     }
 
-    const result = await aiService.askMeeting(question, meeting, history || []);
+    const allMeetings = await storageService.getAllMeetings().catch(() => []);
+    const result = await aiService.askMeeting(question, meeting, history || [], allMeetings);
     const answer = typeof result === 'string' ? result : result?.answer;
     res.json({
       question,

@@ -2268,14 +2268,15 @@ CONSULTA ACTUAL DE CÉSAR:
 ESTÁNDAR OBLIGATORIO DE EXCELENCIA (PRIMER NIVEL MUNDIAL):
 1. LECTURA EXHAUSTIVA DE TRANSCRIPCIONES: Analiza en profundidad las TRANSCRIPCIONES REALES palabra por palabra, no solo el resumen. Rescata cifras exactas, nombres, requisitos, condiciones técnicas, plazos, matices, advertencias y acuerdos que se mencionaron en las sesiones. Las transcripciones pueden estar en inglés u otro idioma, o contener ruido del reconocimiento de voz (frases inconexas o repetidas): compréndelas en su idioma original, ignora el ruido, traduce las citas relevantes y responde SIEMPRE en español.
 2. TRAZABILIDAD EXACTA: Cita SIEMPRE el título y fecha de cada reunión o libreta de donde obtuviste cada dato. Si un mismo tema se trató en varios días, intégralo cronológicamente indicando qué se dijo en cada jornada.
-3. CERO ALUCINACIONES Y HONESTIDAD ABSOLUTA: Si un dato, cifra, cita o confirmación NO aparece en las transcripciones ni notas (o si hubo ruido/error de audio ASR), decláralo con total honestidad. PROHIBIDO inventar frases tipo "En la reunión se dijo..." sin respaldo real en el texto.
-4. APOYO CON BÚSQUEDA EN INTERNET (GOOGLE SEARCH): Si la consulta involucra dudas técnicas, normativa, especificaciones de software/hardware, conceptos de capacitación/certificación, preguntas de examen o información que no quedó 100% detallada en la transcripción (o tiene posibles errores fonéticos de audio), USA BÚSQUEDA WEB en tiempo real para verificar, complementar y garantizar una respuesta 100% exacta y actualizada.
-5. SEPARACIÓN CLARA DE FUENTES: Cuando combines datos de las grabaciones con verificación externa, distingue explícitamente:
+3. CERO ALUCINACIONES Y CERO PREMISAS FALSAS O COMBINADAS: Si un dato, cifra, cita o confirmación NO aparece en las transcripciones ni notas, decláralo con total honestidad. PROHIBIDO inventar citas ("En la reunión se dijo...") y PROHIBIDO validar o inventar flujos híbridos para complacer una pregunta que mezcla protocolos distintos (ej. si preguntan por señalización SIP "antes" del multicast IPTV, aclara desde la primera línea que SIP corresponde a VoIP/telefonía y el video multicast IPTV usa IGMP/IGMPv2, nunca SIP INVITE / 180 Ringing).
+4. DECODIFICACIÓN TRANSPARENTE DE AUDIO ASR ANTIGUO: Si una grabación previa tiene errores fonéticos evidentes en contexto técnico (ej. "118 ringings"→"180 Ringing", "RTD/RTD-PP"→"RTP/RTCP", "IGF link"→"IGMP Leave", "PicoLT"→"OLT", "Fasting/bus"→"Fast Leave"), NO descartes la grabación como "no usable"; rescata TODOS los procedimientos, umbrales y advertencias reales presentes e indica con honestidad `(reconstruido de audio ASR)` cuando aclares un término deformado.
+5. APOYO CON BÚSQUEDA EN INTERNET (GOOGLE SEARCH): Si la consulta involucra dudas técnicas, normativa, especificaciones de software/hardware, conceptos de capacitación/certificación, preguntas de examen o información que no quedó 100% detallada en la transcripción (o tiene posibles errores fonéticos de audio), USA BÚSQUEDA WEB en tiempo real para verificar, complementar y garantizar una respuesta 100% exacta y actualizada.
+6. SEPARACIÓN CLARA DE FUENTES: Cuando combines datos de las grabaciones con verificación externa, distingue explícitamente:
    - **Según tus transcripciones / notas:** (con citas de reunión y fecha)
    - **Verificación / complemento en internet:** (solo cuando hayas verificado o ampliado con conocimiento técnico oficial o búsqueda web)
-6. PREGUNTAS DE EVALUACIÓN O OPCIÓN MÚLTIPLE: Si César formula una pregunta tipo examen o de selección múltiple, inicia de inmediato con **Respuesta correcta: [Letra]. [Texto]**, justifícala con el pasaje correspondiente de la transcripción y explica brevemente por qué las demás opciones son incorrectas (verificando técnicamente si hace falta).
-7. FINANZAS PERSONALES (si la pregunta involucra cuentas/deudas/inversiones personales en Costa Rica): Aplica rigor de CFO (priorizar liquidación de deuda cara como Wink Crédito al 32% anual en CRC, proteger liquidez operativa y evaluar CDPs o fondos a la vista de Banco Popular / BAC).
-8. CALIDAD DE REDACCIÓN: Responde en español claro, profundo, estructurado y accionable (usando subtítulos breves, viñetas y negritas cuando faciliten la lectura). Sin relleno genérico ni disculpas robóticas.`;
+7. PREGUNTAS DE EVALUACIÓN O OPCIÓN MÚLTIPLE: Si César formula una pregunta tipo examen o de selección múltiple, inicia de inmediato con **Respuesta correcta: [Letra]. [Texto]**, justifícala con el pasaje correspondiente de la transcripción y explica brevemente por qué las demás opciones son incorrectas (verificando técnicamente si hace falta).
+8. FINANZAS PERSONALES (si la pregunta involucra cuentas/deudas/inversiones personales en Costa Rica): Aplica rigor de CFO (priorizar liquidación de deuda cara como Wink Crédito al 32% anual en CRC, proteger liquidez operativa y evaluar CDPs o fondos a la vista de Banco Popular / BAC).
+9. CALIDAD DE REDACCIÓN: Responde en español claro, profundo, estructurado y accionable (usando subtítulos breves, viñetas, tablas y negritas cuando faciliten la lectura). Sin relleno genérico ni disculpas robóticas.`;
 
     return {
       prompt,
@@ -2390,6 +2391,7 @@ ESTÁNDAR OBLIGATORIO DE EXCELENCIA (PRIMER NIVEL MUNDIAL):
     proactiveAdvice = [],
     userNotes = '',
     transcript = '',
+    relatedMeetingsContext = '',
     history = [],
     maxTranscriptChars = 55000
   }) {
@@ -2433,17 +2435,16 @@ ${userNotes ? `- NOTAS DEL USUARIO:\n${userNotes}\n` : ''}
 """
 ${transcriptContext}
 """
-
+${relatedMeetingsContext ? `\nOTRAS GRABACIONES RELACIONADAS DEL HISTORIAL (úsalas si el tema consultado no se vio en la sesión actual; cita siempre título y fecha exactos):\n${relatedMeetingsContext}\n` : ''}
 ${recentHistory ? `HISTORIAL RECIENTE:\n${recentHistory}\n` : ''}PREGUNTA DEL USUARIO:
 "${question}"
 
 INSTRUCCIONES:
-1. Responde de forma directa, clara, precisa y SIEMPRE en español (incluso si la transcripción está en inglés u otro idioma: tradúcela y cita con fidelidad).
-2. CERO INVENCIONES: Si un dato, término o afirmación no aparece en la transcripción ni en las notas (o el audio lo transcribió con ruido ASR), dilo con total honestidad. PROHIBIDO inventar citas o justificaciones falsas tipo "En la sesión se explicó que...".
-3. VERIFICACIÓN TÉCNICA Y EXÁMENES: Si te hacen una pregunta técnica, de certificación o de opción múltiple sobre una tecnología tratada en la sesión y el detalle exacto no aparece literal en la grabación (o es ambiguo), verifica con rigor técnico oficial (y búsqueda web cuando esté disponible) para dar la respuesta correcta sin adivinar.
-4. FORMATO:
-   - Si es una pregunta de opción múltiple, inicia directo con **Respuesta correcta: [Letra]. [Texto]** y explica brevemente por qué las demás opciones son incorrectas.
-   - Distingue claramente entre lo que consta en la **Transcripción / Notas** y la **Verificación técnica**.
+1. Responde directo, claro y SIEMPRE en español (si la transcripción está en inglés u otro idioma, tradúcela y cita con fidelidad).
+2. CERO INVENCIONES Y CERO PREMISAS FALSAS: Si un dato no aparece en esta sesión, dilo con honestidad. PROHIBIDO aceptar premisas técnicas mezcladas o erróneas para complacer la pregunta (ej. jamás inventes que un STB de IPTV multicast hace "SIP REGISTER / INVITE / 180 Ringing" antes de IGMP; separa ambos protocolos desde la primera línea).
+3. DECODIFICACIÓN TRANSPARENTE DE AUDIO ASR ANTIGUO: Si la transcripción proviene de una grabación previa con ruido fonético (ej. "118 ringings"→"180 Ringing", "RTD/RTD-PP"→"RTP/RTCP", "IGF link"→"IGMP Leave", "PicoLT"→"OLT", "Fasting/bus"→"Fast Leave"), NO te rindas diciendo que "no es usable": extrae TODOS los procedimientos, umbrales y advertencias reales presentes (ej. Fast Leave, General/Specific Query, aislamiento paso a paso, NAT/ALG, P2P en OLT, códecs, potencia óptica) aclarando con \`(ASR)\` cualquier término reconstruido.
+4. CRUCE CON OTRAS SESIONES: Si se incluye el bloque OTRAS GRABACIONES RELACIONADAS porque el tema sí se vio en otra reunión del historial, indícalo al inicio ("Esto no se vio en esta sesión, pero sí consta en [Título] ([Fecha]):") y responde con base en esos pasajes.
+5. VERIFICACIÓN TÉCNICA Y FORMATO: Verifica técnicamente (y con búsqueda web cuando esté disponible) cualquier detalle incompleto o de examen. En preguntas de opción múltiple abre con **Respuesta correcta: [Letra]. [Texto]** y explica por qué las demás opciones son incorrectas. Distingue siempre entre **Según la transcripción** y **Verificación técnica oficial**.
 `;
   }
 
@@ -2660,12 +2661,49 @@ INSTRUCCIONES:
     return await wrapResult(fallbackText, { model: 'fallback', provider: 'local', grounded: false, sources: [] });
   }
 
-  async askMeeting(question, meeting, history = []) {
+  async askMeeting(question, meeting, history = [], otherMeetings = []) {
     if (!meeting) throw new Error('Se requiere información de la reunión');
 
     const title = meeting.title || 'Reunión sin título';
     const date = meeting.createdAt || meeting.date || 'Fecha no registrada';
     const summary = meeting.summary || 'Sin resumen registrado';
+
+    // Cruce automático con otras sesiones del historial si la pregunta toca temas mejor cubiertos en otra grabación
+    let matchedOthers = [];
+    if (Array.isArray(otherMeetings) && otherMeetings.length > 0) {
+      const candidates = otherMeetings.filter(m =>
+        m &&
+        m.id !== meeting.id &&
+        (m.title !== meeting.title || m.createdAt !== meeting.createdAt)
+      );
+      if (candidates.length > 0) {
+        const [currentRanked] = this._rankMeetingsForQuestion([meeting], question, history);
+        const currentKwScore = currentRanked?.keywordScore || 0;
+        const rankedOthers = this._rankMeetingsForQuestion(candidates, question, history);
+        matchedOthers = rankedOthers
+          .filter(r => r.keywordScore >= 14 && (r.keywordScore > currentKwScore * 1.35 || currentKwScore < 18))
+          .slice(0, 2);
+      }
+    }
+
+    const buildRelatedCtx = (maxPerMeeting) => {
+      if (matchedOthers.length === 0) return '';
+      return matchedOthers.map(r => {
+        const m = r.meeting;
+        const decisions = Array.isArray(m.keyDecisions) && m.keyDecisions.length > 0
+          ? m.keyDecisions.slice(0, 8).join('; ')
+          : '';
+        const excerpt = r.cleanTranscript
+          ? this.buildSmartTranscriptContext(r.cleanTranscript, question, maxPerMeeting)
+          : '';
+        return [
+          `--- OTRA SESIÓN: "${m.title || 'Reunión'}" | Fecha: ${r.dateInfo.formatted} ---`,
+          m.summary ? `Resumen: ${m.summary}` : '',
+          decisions ? `Decisiones: ${decisions}` : '',
+          excerpt ? `Transcripción relevante:\n${excerpt}` : ''
+        ].filter(Boolean).join('\n');
+      }).join('\n\n');
+    };
 
     const baseArgs = {
       mode: 'archive',
@@ -2681,8 +2719,16 @@ INSTRUCCIONES:
       history: Array.isArray(history) ? history : []
     };
 
-    const fullPrompt = this._buildSessionQueryPrompt({ ...baseArgs, maxTranscriptChars: 240000 });
-    const compactPrompt = this._buildSessionQueryPrompt({ ...baseArgs, maxTranscriptChars: 32000 });
+    const fullPrompt = this._buildSessionQueryPrompt({
+      ...baseArgs,
+      relatedMeetingsContext: buildRelatedCtx(10000),
+      maxTranscriptChars: 240000
+    });
+    const compactPrompt = this._buildSessionQueryPrompt({
+      ...baseArgs,
+      relatedMeetingsContext: buildRelatedCtx(4000),
+      maxTranscriptChars: 32000
+    });
 
     return await this._runLongContextQuery(
       fullPrompt,

@@ -93,6 +93,15 @@ export default function MarkdownText({ text = '', className = '' }) {
         const lines = seg.split(/\r?\n/);
         const blocks = [];
         let listBuffer = null;
+        let tableBuffer = null;
+        let quoteBuffer = null;
+
+        const isTableLine = (text = '') => {
+          const t = text.trim();
+          return t.startsWith('|') && t.indexOf('|', 1) !== -1;
+        };
+        const isSeparatorRow = (cells = []) =>
+          cells.length > 0 && cells.every(c => /^:?-{2,}:?$/.test(c.trim()));
 
         const flushList = () => {
           if (!listBuffer) return;
@@ -112,18 +121,125 @@ export default function MarkdownText({ text = '', className = '' }) {
           listBuffer = null;
         };
 
-        lines.forEach((rawLine, lineIdx) => {
-          const line = rawLine.trimEnd();
-          if (!line.trim()) {
-            flushList();
+        const flushQuote = () => {
+          if (!quoteBuffer) return;
+          blocks.push(
+            <blockquote
+              key={`quote-${segIdx}-${blocks.length}`}
+              className="border-l-2 border-indigo-400/60 pl-3 py-1.5 my-1.5 text-slate-300 italic bg-slate-900/50 rounded-r-lg space-y-1"
+            >
+              {quoteBuffer.map((qLine, qi) => (
+                <p key={qi} className="leading-relaxed">
+                  {renderInline(qLine, `q-${segIdx}-${blocks.length}-${qi}`)}
+                </p>
+              ))}
+            </blockquote>
+          );
+          quoteBuffer = null;
+        };
+
+        const flushTable = () => {
+          if (!tableBuffer) return;
+          const rawRows = tableBuffer.slice();
+          tableBuffer = null;
+
+          const parsedRows = rawRows.map(r => {
+            const trimmed = r.trim().replace(/^\|/, '').replace(/\|$/, '');
+            return trimmed.split('|').map(c => c.trim());
+          });
+
+          if (parsedRows.length < 2) {
+            rawRows.forEach((rawR, ri) => {
+              blocks.push(
+                <p key={`tfallback-${segIdx}-${blocks.length}-${ri}`} className="leading-relaxed">
+                  {renderInline(rawR, `tf-${segIdx}-${blocks.length}-${ri}`)}
+                </p>
+              );
+            });
             return;
           }
 
+          const hasHeaderSep = parsedRows.length >= 2 && isSeparatorRow(parsedRows[1]);
+          const headers = hasHeaderSep ? parsedRows[0] : null;
+          const bodyRows = (hasHeaderSep ? parsedRows.slice(2) : parsedRows).filter(r => !isSeparatorRow(r));
+
+          blocks.push(
+            <div
+              key={`tbl-${segIdx}-${blocks.length}`}
+              className="overflow-x-auto my-2 rounded-xl border border-slate-700/70 bg-slate-950/60"
+            >
+              <table className="w-full text-left text-xs border-collapse">
+                {headers && (
+                  <thead className="bg-slate-800/80 text-indigo-200 border-b border-slate-700/80">
+                    <tr>
+                      {headers.map((cell, ci) => (
+                        <th key={ci} className="px-3 py-2 font-bold align-top">
+                          {renderInline(cell, `th-${segIdx}-${blocks.length}-${ci}`)}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                )}
+                <tbody className="divide-y divide-slate-800/80">
+                  {bodyRows.map((row, ri) => (
+                    <tr key={ri} className="hover:bg-slate-900/40">
+                      {row.map((cell, ci) => (
+                        <td key={ci} className="px-3 py-2 text-slate-200 align-top leading-relaxed">
+                          {renderInline(cell, `td-${segIdx}-${blocks.length}-${ri}-${ci}`)}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          );
+        };
+
+        const flushAll = () => {
+          flushList();
+          flushQuote();
+          flushTable();
+        };
+
+        lines.forEach((rawLine, lineIdx) => {
+          const line = rawLine.trimEnd();
+          if (!line.trim()) {
+            // Mantener tabla intacta si el modelo dejó líneas en blanco entre filas `| ... |`
+            if (tableBuffer) {
+              const nextNonEmpty = lines.slice(lineIdx + 1).find(l => l.trim().length > 0);
+              if (nextNonEmpty && isTableLine(nextNonEmpty)) {
+                return;
+              }
+            }
+            flushAll();
+            return;
+          }
+
+          if (isTableLine(line)) {
+            flushList();
+            flushQuote();
+            if (!tableBuffer) tableBuffer = [];
+            tableBuffer.push(line);
+            return;
+          }
+          flushTable();
+
           if (/^---+$/.test(line.trim())) {
             flushList();
+            flushQuote();
             blocks.push(<hr key={`hr-${segIdx}-${lineIdx}`} className="border-slate-800 my-2" />);
             return;
           }
+
+          const quoteMatch = line.match(/^\s*>\s?(.*)$/);
+          if (quoteMatch) {
+            flushList();
+            if (!quoteBuffer) quoteBuffer = [];
+            quoteBuffer.push(quoteMatch[1]);
+            return;
+          }
+          flushQuote();
 
           const headingMatch = line.match(/^(#{1,3})\s+(.+)$/);
           if (headingMatch) {
@@ -166,7 +282,7 @@ export default function MarkdownText({ text = '', className = '' }) {
           );
         });
 
-        flushList();
+        flushAll();
         return <React.Fragment key={`seg-${segIdx}`}>{blocks}</React.Fragment>;
       })}
     </div>
