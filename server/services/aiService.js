@@ -417,17 +417,17 @@ Debes responder ÚNICAMENTE con un objeto JSON válido (sin markdown, sin bloque
       .join('')
       .trim();
 
-    if (formatted.length > 1850) {
+    if (formatted.length > 1400) {
       const compactLines = formatted.split(/\r?\n/).filter(Boolean);
       const nowLine = compactLines.find(l => l.startsWith('🔴')) || compactLines[0] || '';
-      const bullets = compactLines.filter(l => /^[•\-*]\s+/.test(l)).slice(0, 8);
+      const bullets = compactLines.filter(l => /^[•\-*]\s+/.test(l)).slice(0, 6);
       if (bullets.length > 0) {
         const rebuilt = [nowLine, '📌 EVOLUCIÓN Y SÍNTESIS:', ...bullets].filter(Boolean).join('\n');
-        formatted = rebuilt.slice(0, 1850).trim();
+        formatted = rebuilt.slice(0, 1400).trim();
       } else {
-        const cut = formatted.slice(0, 1847);
+        const cut = formatted.slice(0, 1397);
         const lastPeriod = Math.max(cut.lastIndexOf('. '), cut.lastIndexOf(' '));
-        formatted = (lastPeriod > 600 ? cut.slice(0, lastPeriod + 1) : cut).trim();
+        formatted = (lastPeriod > 500 ? cut.slice(0, lastPeriod + 1) : cut).trim();
       }
     }
 
@@ -672,15 +672,15 @@ ${newChunkText ? `LO ÚLTIMO HABLADO AHORA MISMO (Analiza e incorpora esto al in
 
 INSTRUCCIONES CRÍTICAS:
 1. PROHIBIDO decir "la sesión concluyó", "cierre de reunión", "finalización formal", "gestión de bajas" o "agradecimientos finales": la reunión sigue EN VIVO en curso.
-2. En "summary" (máximo 240 palabras), usa siempre este formato limpio:
+2. En "summary" (máximo 170 palabras), usa siempre este formato limpio:
    - Primera línea: "🔴 AHORA: [1 frase concreta sobre lo que se está tratando en este momento]"
-   - Debajo: "📌 EVOLUCIÓN Y SÍNTESIS:" seguido de 1 a 8 viñetas ("•") según la duración y contenido REAL hablado. Al avanzar una reunión larga (15-60+ min), consolida los bloques temáticos anteriores y añade los bloques nuevos para reflejar TODO lo tratado hasta ahora sin quedar estancado en los primeros minutos.
+   - Debajo: "📌 EVOLUCIÓN Y SÍNTESIS:" seguido de 1 a 6 viñetas ("•") concretas según evidencia real. Al avanzar la reunión, consolida los temas anteriores y añade los bloques nuevos sin quedar estancado en el inicio.
 3. Respeta estrictamente la terminología real de esta sesión. PROHIBIDO inyectar nombres de otros dominios o herramientas no mencionadas (como HikCentral, iVMS o sistemas ajenos) si no aparecen en el audio.
 4. CERO RELLENO CORPORATIVO Y CERO INVENCIONES: Incluye SOLO los elementos con evidencia real (de 0 a 12 en keyTopics/keyDecisions, 0 a 10 en actionItems, 0 a 8 en proactiveAdvice). Si apenas empieza la sesión o el bloque tiene poco contenido, devuelve pocos ítems o listas vacías; PROHIBIDO inventar frases de relleno como "monitoreo de estabilidad", "documentación actualizada" o "gestión de preguntas de la audiencia" si no se dijeron explícitamente.
 5. ${audioOnlyMode
   ? 'AUDIO ADJUNTO DIRECTO: Escucha con máxima atención el clip de audio adjunto y transcribe en "transcript" TODO lo hablado palabra por palabra en su idioma ORIGINAL. Si el clip contiene únicamente silencio o ruido ininteligible sin palabras claras, devuelve "transcript": "" y conserva exactamente el resumen previo sin inventar nada.'
-  : 'En "transcript", devuelve únicamente el texto limpio del último fragmento hablado en su idioma ORIGINAL (el servidor ya conserva la transcripción total acumulada).'}
-6. IDIOMA: La sesión puede estar en inglés, chino, español u otro idioma. Comprende el idioma original y redacta SIEMPRE "title", "summary", "keyTopics", "keyDecisions", "actionItems" y "proactiveAdvice" en ESPAÑOL profesional. Ignora ruido o repeticiones sin sentido del reconocimiento de voz: no las conviertas en acuerdos ni tareas.
+  : 'NO devuelvas campo "transcript" porque el servidor ya conserva la transcripción íntegra.'}
+6. IDIOMA: La sesión puede estar en inglés, chino, español u otro idioma. Comprende el idioma original y redacta SIEMPRE en ESPAÑOL profesional. Ignora ruido o repeticiones sin sentido del reconocimiento de voz: no las conviertas en acuerdos ni tareas.
 
 Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
 {
@@ -699,20 +699,25 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
   ],
   "proactiveAdvice": [
     "Nota analítica o alerta relevante basada en lo hablado"
-  ],
-  "transcript": "Transcripción fiel y limpia del audio/fragmento reciente (o vacío si fue silencio)"
+  ]${audioOnlyMode ? ',\n  "transcript": "Transcripción fiel del clip de audio (o vacío si fue silencio)"' : ''}
 }
 `;
   }
 
   async transcribeWithGroq(audioBuffer, mimeType = 'audio/webm', timeoutMsOrOpts = 12000) {
-    if (!config.GROQ_API_KEY || !audioBuffer || audioBuffer.length < 400) {
-      return '';
-    }
-
     const opts = typeof timeoutMsOrOpts === 'object' && timeoutMsOrOpts !== null
       ? timeoutMsOrOpts
       : { timeoutMs: timeoutMsOrOpts };
+    const returnStatus = Boolean(opts.returnStatus);
+    const finish = (text, failed, reason) => (returnStatus ? { text, failed, reason } : text);
+
+    if (!config.GROQ_API_KEY) {
+      return finish('', true, 'no_key');
+    }
+    if (!audioBuffer || audioBuffer.length < 400) {
+      return finish('', false, 'empty_audio');
+    }
+
     const timeoutMs = Number(opts.timeoutMs) || 12000;
     const whisperModel = opts.model || config.GROQ_WHISPER_MODEL || 'whisper-large-v3-turbo';
     const promptHint = (opts.prompt || '').trim();
@@ -720,7 +725,7 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
     const coolUntil = this._whisperCooldownUntil?.get(whisperModel) || 0;
     if (Date.now() < coolUntil) {
       console.warn(`[Groq Whisper Cooldown] ${whisperModel} en pausa (${Math.ceil((coolUntil - Date.now()) / 1000)}s restantes).`);
-      return '';
+      return finish('', true, 'cooldown');
     }
 
     const controller = new AbortController();
@@ -782,7 +787,7 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
           this._whisperCooldownUntil?.set(whisperModel, Date.now() + cooldownSec * 1000);
         }
         console.warn(`[Groq Whisper Error ${response.status} (${whisperModel})]:`, errText);
-        return '';
+        return finish('', true, response.status === 429 ? 'http_429' : 'http_error');
       }
 
       const data = await response.json();
@@ -807,11 +812,12 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
       }
       text = this.collapseWhisperLoops(text);
       console.log(`[Groq Whisper OK (${whisperModel}${data.language ? ', idioma ' + data.language : ''})]: Transcritos ${text.length} caracteres`);
-      return text;
+      return finish(text, false, text ? 'ok' : 'silence');
     } catch (err) {
       clearTimeout(timer);
-      console.warn('[Groq Whisper Warn]:', err.name === 'AbortError' ? `Timeout (${timeoutMs}ms)` : err.message);
-      return '';
+      const isTimeout = err.name === 'AbortError';
+      console.warn('[Groq Whisper Warn]:', isTimeout ? `Timeout (${timeoutMs}ms)` : err.message);
+      return finish('', true, isTimeout ? 'timeout' : 'network_error');
     }
   }
 
@@ -878,7 +884,7 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
       reqBody.response_format = { type: 'json_object' };
     }
     if (/qwen3\.8-27b/i.test(modelToUse)) {
-      reqBody.max_tokens = 900;
+      reqBody.max_tokens = 1800;
     }
 
     try {
@@ -1026,9 +1032,10 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
     let speechDelta = (newTranscriptChunk || '').trim();
     let whisperText = '';
     let whisperEngineUsed = null;
+    let whisperFailed = false;
     const hasIncomingAudio = Boolean(audioBuffer && audioBuffer.length >= 400);
 
-    // 1. Transcribir SIEMPRE el nuevo fragmento de audio entrante con glosario contextual y fallback automático
+    // 1. Transcribir SIEMPRE el nuevo fragmento de audio entrante distinguiendo silencio (HTTP 200) vs fallo (429/timeout)
     if (hasIncomingAudio) {
       const primaryWhisperModel = config.GROQ_WHISPER_MODEL || 'whisper-large-v3';
       const fallbackWhisperModel = primaryWhisperModel === 'whisper-large-v3' ? 'whisper-large-v3-turbo' : 'whisper-large-v3';
@@ -1036,33 +1043,42 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
 
       try {
         const whisperTimeout = Math.min(6200, Math.max(2500, getRemainingMs()));
-        const rawWhisper = await this.transcribeWithGroq(audioBuffer, mimeType, {
+        const primaryRes = await this.transcribeWithGroq(audioBuffer, mimeType, {
           timeoutMs: whisperTimeout,
           model: primaryWhisperModel,
           prompt: whisperPrompt,
-          language
+          language,
+          returnStatus: true
         });
-        whisperText = this.filterWhisperHallucinations(rawWhisper);
+        whisperText = this.filterWhisperHallucinations(primaryRes?.text || '');
         if (whisperText) whisperEngineUsed = primaryWhisperModel;
+        whisperFailed = Boolean(primaryRes?.failed);
       } catch (wErr) {
+        whisperFailed = true;
         console.warn(`[Whisper Live Warn] (${primaryWhisperModel}):`, wErr.message);
       }
 
-      if (!whisperText && getRemainingMs() >= 4500) {
+      // Solo intentar Whisper fallback si el primario realmente FALLÓ (429/timeout/error), nunca sobre silencio HTTP 200
+      if (!whisperText && whisperFailed && getRemainingMs() >= 4500) {
         try {
           const fallbackTimeout = Math.min(4500, Math.max(2000, getRemainingMs() - 1500));
-          const rawFallback = await this.transcribeWithGroq(audioBuffer, mimeType, {
+          const fallbackRes = await this.transcribeWithGroq(audioBuffer, mimeType, {
             timeoutMs: fallbackTimeout,
             model: fallbackWhisperModel,
             prompt: whisperPrompt,
-            language
+            language,
+            returnStatus: true
           });
-          whisperText = this.filterWhisperHallucinations(rawFallback);
+          whisperText = this.filterWhisperHallucinations(fallbackRes?.text || '');
           if (whisperText) {
             whisperEngineUsed = fallbackWhisperModel;
+            whisperFailed = false;
             console.log(`[Whisper Live Fallback OK] (${fallbackWhisperModel})`);
+          } else {
+            whisperFailed = Boolean(fallbackRes?.failed);
           }
         } catch (fErr) {
+          whisperFailed = true;
           console.warn(`[Whisper Live Fallback Warn] (${fallbackWhisperModel}):`, fErr.message);
         }
       }
@@ -1078,6 +1094,7 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
     const fullAccumulatedTranscript = this.appendTranscriptDelta(baseTranscript, deltaText);
     const notesText = (userNotes || '').trim();
     const hasPrevSummary = Boolean(cleanPreviousContext?.summary && cleanPreviousContext.summary.trim().length > 20);
+    const needMultimodalAudio = Boolean(!deltaText && !notesText && hasIncomingAudio && whisperFailed);
 
     // 2. Si no hay nada nuevo ni previo ni audio entrante, estado de espera limpio
     if (!fullAccumulatedTranscript && !notesText && !audioBuffer) {
@@ -1096,8 +1113,8 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
       };
     }
 
-    // 3. Omitir LLM solo si NO hubo texto nuevo NI audio entrante (nunca bloquear el rescate por Gemini Audio)
-    if (!deltaText && hasPrevSummary && !notesText && !hasIncomingAudio) {
+    // 3. Omitir LLM si Whisper confirmó silencio (no hubo voz ni fallo real) o no llegó audio ni texto nuevo
+    if (!deltaText && hasPrevSummary && !notesText && !needMultimodalAudio) {
       return {
         title: cleanPreviousContext?.title,
         summary: cleanPreviousContext.summary,
@@ -1108,13 +1125,12 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
         transcript: fullAccumulatedTranscript,
         lastChunkTranscript: '',
         deltaWords: 0,
-        transcriptionEngine: 'idle'
+        transcriptionEngine: hasIncomingAudio ? 'whisper-silence' : 'idle'
       };
     }
 
-    // Mantener contexto reciente amplio (9000 chars) para síntesis evolutiva sin perder el historial completo
-    const recentTranscript = fullAccumulatedTranscript.slice(-9000);
-    const needMultimodalAudio = Boolean(!deltaText && !notesText && hasIncomingAudio);
+    // Mantener contexto reciente ágil (4500 chars) para no degradar latencia/foco de modelos live_fast
+    const recentTranscript = fullAccumulatedTranscript.slice(-4500);
     const prompt = this.buildLivePrompt(cleanMeetingTitle || cleanPreviousContext?.title, recentTranscript, deltaText, cleanPreviousContext, notesText, needMultimodalAudio);
 
     // 4. Selección dinámica vía ModelRegistry + Circuit Breaker:
@@ -1414,7 +1430,7 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
           bodyObj.response_format = { type: 'json_object' };
         }
         if (/qwen3\.8-27b/i.test(modelName)) {
-          bodyObj.max_tokens = 900;
+          bodyObj.max_tokens = 1800;
         }
         const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
           method: 'POST',
@@ -3361,18 +3377,17 @@ ${recentHistory ? `\nHISTORIAL RECIENTE DE ESTA CONVERSACIÓN:\n${recentHistory}
 CONSULTA ACTUAL DE CÉSAR:
 "${question}"
 
-ESTÁNDAR OBLIGATORIO DE EXCELENCIA (PRIMER NIVEL MUNDIAL — RESPUESTA EN 3 CAPAS):
+ESTÁNDAR OBLIGATORIO DE EXCELENCIA (PRIMER NIVEL MUNDIAL):
 1. LECTURA EXHAUSTIVA Y TRAZABILIDAD: Analiza las TRANSCRIPCIONES REALES, material adjunto y libretas palabra por palabra. Cita SIEMPRE el título y fecha de cada reunión (y "[Material de apoyo: Título]" si aplica). Comprende audio en inglés u otro idioma ignorando bucles o relleno del resumen en vivo, y responde SIEMPRE en español.
 2. CERO INVENCIONES Y CERO PREMISAS MEZCLADAS: PROHIBIDO inventar citas ("En la reunión se dijo...") o validar preguntas que mezclan protocolos incompatibles (ej. aclarar desde la primera línea que SIP es VoIP y el video multicast IPTV usa IGMP/IGMPv2).
-3. ANÁLISIS CONTEXTUAL E HIPÓTESIS FONÉTICAS (SI FALTA INFORMACIÓN O HAY RUIDO ASR): Si un concepto, nombre o término preguntado NO quedó definido en la reunión o suena deformado por reconocimiento de voz (ASR), NO te frenes diciendo simplemente "no puedo definirlo". Analiza las pistas reales del entorno (idioma del audio, montos/cifras, vocabulario técnico cercano y el dominio real de la sesión) y plantea las interpretaciones más probables indicando explícitamente "(hipótesis contextual / posible error fonético ASR)" o "(reconstruido de audio ASR)".
-4. INVESTIGACIÓN ACTIVA Y MEJOR RESPUESTA EN INTERNET (OBLIGATORIO ANTE VACÍOS): Cuando la transcripción no tenga la respuesta completa o un término no aparezca explicado, USA el DOSSIER DE INVESTIGACIÓN WEB y/o tu búsqueda web en tiempo real (Google Search) para encontrar y entregar la MEJOR explicación, definición, causa probable o solución aplicada al contexto de la reunión.
-5. SEPARACIÓN TRANSPARENTE EN 3 CAPAS (cuando aplique):
-   - **1. Confirmado en tus transcripciones / notas:** (solo hechos verificables y citas literales)
-   - **2. Lectura contextual e hipótesis (vacíos o ruido ASR):** (inferencias razonadas según el contexto de la reunión)
-   - **3. Mejor respuesta investigada / verificación en internet:** (explicación sólida de la web/estándar técnico aplicada al caso, citando fuentes)
-6. PREGUNTAS DE EVALUACIÓN O OPCIÓN MÚLTIPLE: Si César formula una pregunta tipo examen o de selección múltiple, inicia de inmediato con **Respuesta correcta: [Letra]. [Texto]**, justifícala con la transcripción y explica por qué las demás opciones son incorrectas.
-7. FINANZAS PERSONALES (si la pregunta involucra cuentas/deudas/inversiones en Costa Rica): Aplica rigor de CFO (priorizar liquidación de deuda cara como Wink Crédito al 32% anual en CRC, proteger liquidez operativa y evaluar CDPs o fondos a la vista de Banco Popular / BAC).
-8. CALIDAD DE REDACCIÓN: Responde en español claro, profundo, estructurado y accionable (subtítulos breves, viñetas, tablas y negritas). Sin relleno genérico ni disculpas robóticas.`;
+3. ANÁLISIS CONTEXTUAL Y BÚSQUEDA WEB CUANDO FALTE INFORMACIÓN O HAYA RUIDO ASR:
+   - Si la transcripción SÍ responde lo preguntado, respóndelo con precisión y profundidad directa sin inventar conjeturas innecesarias.
+   - SOLO si un concepto/término no quedó definido en la reunión o suena deformado por ASR, analiza las pistas del entorno (idioma, montos, vocabulario cercano) para deducir interpretaciones probables y usa Google Search / el Dossier Web para ofrecer la mejor respuesta fundamentada de acuerdo con el contexto de la reunión, separando claramente:
+     * **Según tus transcripciones / notas:** (hechos verificables)
+     * **Análisis contextual / verificación en internet:** (hipótesis ASR y explicación investigada, citando fuentes)
+4. PREGUNTAS DE EVALUACIÓN O OPCIÓN MÚLTIPLE: Si César formula una pregunta tipo examen o de selección múltiple, inicia de inmediato con **Respuesta correcta: [Letra]. [Texto]**, justifícala con la transcripción y explica por qué las demás opciones son incorrectas.
+5. FINANZAS PERSONALES (si la pregunta involucra cuentas/deudas/inversiones en Costa Rica): Aplica rigor de CFO (priorizar liquidación de deuda cara como Wink Crédito al 32% anual en CRC, proteger liquidez operativa y evaluar CDPs o fondos a la vista de Banco Popular / BAC).
+6. CALIDAD DE REDACCIÓN: Responde en español claro, profundo, estructurado y accionable (subtítulos breves, viñetas, tablas y negritas). Sin relleno genérico ni disculpas robóticas.`;
 
     return {
       prompt,
@@ -3423,7 +3438,7 @@ ESTÁNDAR OBLIGATORIO DE EXCELENCIA (PRIMER NIVEL MUNDIAL — RESPUESTA EN 3 CAP
     const totalBudgetMs = Math.max(12000, Number(timeBudgetMs) || 42000);
     const rankedMeetings = this._rankMeetingsForQuestion(meetingsList || [], question, history);
 
-    // Construir resumen compacto de contexto para planificar investigación web contextual ANTES de razonar
+    // Contexto compacto reservado SOLO si Gemini falla y hay que investigar para Groq/Cerebras/OpenRouter
     const contextBrief = rankedMeetings.slice(0, 3).map((r, i) => {
       const m = r.meeting;
       const matNames = Array.isArray(m.supportMaterials) && m.supportMaterials.length > 0
@@ -3433,19 +3448,12 @@ ESTÁNDAR OBLIGATORIO DE EXCELENCIA (PRIMER NIVEL MUNDIAL — RESPUESTA EN 3 CAP
       return `Reunión #${i + 1}: "${m.title || 'Sin título'}" (${r.dateInfo.formatted})\nTemas: ${(m.keyTopics || []).join(', ')}\nResumen: ${m.summary || ''}\n${matNames}\nExtracto: ${snippet}`;
     }).join('\n---\n');
 
-    const research = await this._buildContextualResearchDossier({
-      question,
-      contextBrief,
-      timeBudgetMs: Math.min(6200, Math.floor(totalBudgetMs * 0.18))
-    });
-
     const fullBuilt = this._buildSecondBrainPrompt({
       question,
       rankedMeetings,
       notesList,
       history,
       financeBrief,
-      researchDossier: research.dossierBlock,
       persona,
       maxTotalTranscriptChars: 260000,
       maxMeetingsWithTranscript: 12,
@@ -3459,7 +3467,6 @@ ESTÁNDAR OBLIGATORIO DE EXCELENCIA (PRIMER NIVEL MUNDIAL — RESPUESTA EN 3 CAP
       notesList,
       history,
       financeBrief,
-      researchDossier: research.dossierBlock,
       persona,
       maxTotalTranscriptChars: 32000,
       maxMeetingsWithTranscript: 6,
@@ -3477,8 +3484,8 @@ ESTÁNDAR OBLIGATORIO DE EXCELENCIA (PRIMER NIVEL MUNDIAL — RESPUESTA EN 3 CAP
       {
         useGoogleSearch: true,
         preferWebSearch: true,
-        webSearchQuery: research.plan?.searchQueries?.[0] || question,
-        preloadedWebSources: research.webSources,
+        webSearchQuery: question,
+        researchContextBrief: contextBrief,
         returnMeta: true,
         timeBudgetMs: remainingForQuery
       }
@@ -3566,13 +3573,9 @@ ${recentHistory ? `HISTORIAL RECIENTE:\n${recentHistory}\n` : ''}${researchDossi
 INSTRUCCIONES:
 1. Responde directo, claro y SIEMPRE en español (si la transcripción está en inglés u otro idioma, tradúcela y cita con fidelidad; ignora frases de relleno del resumen automático si no están respaldadas por la transcripción).
 2. CERO INVENCIONES Y CERO PREMISAS FALSAS: PROHIBIDO inventar citas ("en la sesión dijeron...") o aceptar premisas técnicas mezcladas (ej. aclarar desde la primera línea que SIP es VoIP y el video multicast IPTV usa IGMP/IGMPv2).
-3. ANÁLISIS CONTEXTUAL Y DECODIFICACIÓN ASR: Si un término o concepto no quedó definido o tiene ruido fonético ASR (ej. "118 ringings"→"180 Ringing", "PicoLT"→"OLT", o nombres propios/técnicos deformados), NO te limites a decir que "no es usable": deduce las pistas del entorno (idioma, cifras, tema) y propón las interpretaciones más probables aclarando con "(hipótesis contextual / ASR)", contrastando también con "[Material de apoyo: Título]".
+3. ANÁLISIS CONTEXTUAL Y DECODIFICACIÓN ASR: Si la transcripción responde lo consultado, contesta directo con rigor. SOLO si un término no quedó definido o tiene ruido fonético ASR (ej. "118 ringings"→"180 Ringing", "PicoLT"→"OLT"), deduce las pistas del entorno (idioma, cifras, tema) y plantea interpretaciones probables aclarando con "(hipótesis contextual / ASR)", contrastando también con "[Material de apoyo: Título]".
 4. CRUCE CON OTRAS SESIONES: Si se incluye el bloque OTRAS GRABACIONES RELACIONADAS porque el tema sí se vio en otra reunión del historial, indícalo al inicio ("Esto no se vio en esta sesión, pero sí consta en [Título] ([Fecha]):") y responde con base en esos pasajes.
-5. INVESTIGACIÓN WEB OBLIGATORIA ANTE VACÍOS Y FORMATO EN 3 CAPAS: Cuando la grabación no contenga la explicación completa, usa el DOSSIER DE INVESTIGACIÓN WEB y/o Google Search para entregar la mejor respuesta fundamentada de acuerdo con el contexto de la reunión, distinguiendo siempre:
-   - **1. Según la transcripción / material adjunto:**
-   - **2. Lectura contextual e hipótesis (si hay vacíos o ruido ASR):**
-   - **3. Mejor respuesta investigada / verificación técnica:** (con citas de fuentes web)
-   En preguntas de opción múltiple abre con **Respuesta correcta: [Letra]. [Texto]** y explica por qué las demás opciones son incorrectas.
+5. VERIFICACIÓN EN INTERNET ANTE VACÍOS: Cuando la grabación no contenga la explicación completa, usa Google Search o el Dossier Web para entregar la mejor respuesta fundamentada según el contexto de la reunión, separando **Según la transcripción / material adjunto** de **Análisis contextual / verificación técnica**. En preguntas de opción múltiple abre con **Respuesta correcta: [Letra]. [Texto]** y explica por qué las demás opciones son incorrectas.
 `;
   }
 
@@ -3592,9 +3595,7 @@ INSTRUCCIONES:
       throw new Error('Pregunta requerida');
     }
 
-    const startedAt = Date.now();
     const contextBrief = `Sesión en vivo: "${title}"\nTemas: ${(keyTopics || []).join(', ')}\nResumen: ${summary}\nExtracto: ${this.buildSmartTranscriptContext(transcript, question, 1800)}`;
-    const research = await this._buildContextualResearchDossier({ question, contextBrief, timeBudgetMs: 5500 });
 
     const baseArgs = {
       mode: 'live',
@@ -3607,7 +3608,6 @@ INSTRUCCIONES:
       proactiveAdvice,
       userNotes,
       transcript,
-      researchDossier: research.dossierBlock,
       history
     };
     const fullPrompt = this._buildSessionQueryPrompt({ ...baseArgs, maxTranscriptChars: 240000 });
@@ -3620,10 +3620,10 @@ INSTRUCCIONES:
       {
         useGoogleSearch: true,
         preferWebSearch: true,
-        webSearchQuery: research.plan?.searchQueries?.[0] || question,
-        preloadedWebSources: research.webSources,
+        webSearchQuery: question,
+        researchContextBrief: contextBrief,
         returnMeta: true,
-        timeBudgetMs: Math.max(12000, 40000 - (Date.now() - startedAt))
+        timeBudgetMs: 40000
       }
     );
   }
@@ -3633,6 +3633,7 @@ INSTRUCCIONES:
       useGoogleSearch = false,
       preferWebSearch = false,
       webSearchQuery = '',
+      researchContextBrief = '',
       preloadedWebSources = [],
       returnMeta = false,
       timeBudgetMs = 42000
@@ -3708,7 +3709,19 @@ INSTRUCCIONES:
         fallbackWebCache = { contextText: '', sources: [] };
         return fallbackWebCache;
       }
-      fallbackWebCache = await this._searchWebReal(webSearchQuery, 3000);
+      if (researchContextBrief && getRemainingMs() >= 10000) {
+        const dossier = await this._buildContextualResearchDossier({
+          question: webSearchQuery,
+          contextBrief: researchContextBrief,
+          timeBudgetMs: Math.min(5200, getRemainingMs() - 5500)
+        });
+        fallbackWebCache = {
+          contextText: dossier.dossierBlock || '',
+          sources: dossier.webSources || []
+        };
+      } else {
+        fallbackWebCache = await this._searchWebReal(webSearchQuery, 3000);
+      }
       if (fallbackWebCache.contextText) {
         groqOrSmallPrompt = `${groqOrSmallPrompt}${fallbackWebCache.contextText}`;
       }
@@ -3885,7 +3898,6 @@ INSTRUCCIONES:
       ? `Materiales: ${meeting.supportMaterials.map(sm => sm.title).filter(Boolean).join(', ')}`
       : '';
     const contextBrief = `Sesión: "${title}" (${date})\nTemas: ${(meeting.keyTopics || []).join(', ')}\nResumen: ${summary}\n${matNames}\nExtracto: ${this.buildSmartTranscriptContext(meeting.transcript || '', question, 1800)}`;
-    const research = await this._buildContextualResearchDossier({ question, contextBrief, timeBudgetMs: 6000 });
 
     const baseArgs = {
       mode: 'archive',
@@ -3899,7 +3911,6 @@ INSTRUCCIONES:
       proactiveAdvice: meeting.proactiveAdvice || [],
       transcript: meeting.transcript || 'Transcripción no disponible',
       supportMaterials: Array.isArray(meeting.supportMaterials) ? meeting.supportMaterials : [],
-      researchDossier: research.dossierBlock,
       history: Array.isArray(history) ? history : []
     };
 
@@ -3921,10 +3932,10 @@ INSTRUCCIONES:
       {
         useGoogleSearch: true,
         preferWebSearch: true,
-        webSearchQuery: research.plan?.searchQueries?.[0] || question,
-        preloadedWebSources: research.webSources,
+        webSearchQuery: question,
+        researchContextBrief: contextBrief,
         returnMeta: true,
-        timeBudgetMs: Math.max(12000, 42000 - (Date.now() - startedAt))
+        timeBudgetMs: 42000
       }
     );
   }
@@ -4384,7 +4395,7 @@ REGLAS CRÍTICAS DE EXCELENCIA:
       temperature: 0.2
     };
     if (/qwen3\.8-27b/i.test(targetModel)) {
-      reqBody.max_tokens = 900;
+      reqBody.max_tokens = 1800;
     }
 
     try {
