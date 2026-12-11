@@ -332,6 +332,7 @@ Debes responder ÚNICAMENTE con un objeto JSON válido (sin markdown, sin bloque
       /^all\s+rights\s+reserved.*$/i,
       /^m[úu]sica$/i,
       /^\[(?:m[úu]sica|music|applause|aplausos|silence|silencio|laughter)\]$/i,
+      /^tla[-\s]?tv$/i,
       /^[\s.,…\-_!?¡¿]+$/
     ];
     if (globalHallucinations.some(p => p.test(cleaned))) return '';
@@ -347,7 +348,7 @@ Debes responder ÚNICAMENTE con un objeto JSON válido (sin markdown, sin bloque
         /^(?:gracias(?:\s+gracias)*)$/i,
         /^(?:ok|s[ií]|bueno|bien|vale)\s+gracias$/i,
         /^(?:hasta\s+luego|nos\s+vemos|adi[oó]s|de\s+nada)$/i,
-        /^(?:thank\s+you|thanks(?:\s+for\s+watching)?|bye|you|tema|tema\s+no)$/i
+        /^(?:thank\s+you|thanks(?:\s+for\s+watching)?|bye|you|tema|tema\s+no|tla[-\s]?tv)$/i
       ];
       if (shortSilenceNoise.some(p => p.test(normalizedShort))) return '';
     }
@@ -389,7 +390,7 @@ Debes responder ÚNICAMENTE con un objeto JSON válido (sin markdown, sin bloque
     if (!text || typeof text !== 'string') return false;
     const trimmed = text.trim();
     if (!trimmed) return true;
-    return /gesti[oó]n de bajas|tr[aá]mites de bajas|bajas administrativas|bajas mencionadas|revisar las bajas|la sesi[oó]n (?:ha |haya )?conclu(?:y[oó]|ido)|finalizaci[oó]n formal de la sesi[oó]n|cierre de reuni[oó]n|cierre definitivo de la sesi[oó]n|cierre de ciclo acad[eé]mico|agradecimientos finales|agradecimiento(?:s)? y cortes[ií]a inicial|comentarios informales de cierre|comentarios de cierre|archivar la sesi[oó]n|transcripci[oó]n actual est[aá] incompleta|despedida y cierre formal|^inicio de la? sesi[oó]n$/i.test(trimmed);
+    return /gesti[oó]n de bajas|tr[aá]mites de bajas|bajas administrativas|bajas mencionadas|revisar las bajas|la sesi[oó]n (?:ha |haya )?conclu(?:y[oó]|ido)|finalizaci[oó]n formal de la sesi[oó]n|cierre de reuni[oó]n|cierre definitivo de la sesi[oó]n|cierre de ciclo acad[eé]mico|agradecimientos finales|agradecimiento(?:s)? y cortes[ií]a inicial|comentarios informales de cierre|comentarios de cierre|archivar la sesi[oó]n|transcripci[oó]n actual est[aá] incompleta|despedida y cierre formal|^inicio de la? sesi[oó]n$|continuar con la exposici[oó]n|mantener la (?:sesi[oó]n|transmisi[oó]n) abierta|mantener la interacci[oó]n en el chat|continuar la transmisi[oó]n|fomento de interacci[oó]n de la audiencia|mientras el orador formula las preguntas finales|mientras el orador contin[uú]a su intervenci[oó]n/i.test(trimmed);
   }
 
   sanitizeSummaryText(summary) {
@@ -676,7 +677,7 @@ INSTRUCCIONES CRÍTICAS:
    - Primera línea: "🔴 AHORA: [1 frase concreta sobre lo que se está tratando en este momento]"
    - Debajo: "📌 EVOLUCIÓN Y SÍNTESIS:" seguido de 1 a 6 viñetas ("•") concretas según evidencia real. Al avanzar la reunión, consolida los temas anteriores y añade los bloques nuevos sin quedar estancado en el inicio.
 3. Respeta estrictamente la terminología real de esta sesión. PROHIBIDO inyectar nombres de otros dominios o herramientas no mencionadas (como HikCentral, iVMS o sistemas ajenos) si no aparecen en el audio.
-4. CERO RELLENO CORPORATIVO Y CERO INVENCIONES: Incluye SOLO los elementos con evidencia real (de 0 a 12 en keyTopics/keyDecisions, 0 a 10 en actionItems, 0 a 8 en proactiveAdvice). Si apenas empieza la sesión o el bloque tiene poco contenido, devuelve pocos ítems o listas vacías; PROHIBIDO inventar frases de relleno como "monitoreo de estabilidad", "documentación actualizada" o "gestión de preguntas de la audiencia" si no se dijeron explícitamente.
+4. CERO RELLENO CORPORATIVO Y CERO INVENCIONES: Incluye SOLO los elementos con evidencia real (de 0 a 12 en keyTopics/keyDecisions, 0 a 10 en actionItems, 0 a 8 en proactiveAdvice). PROHIBIDO poner meta-decisiones sobre la llamada en keyDecisions (como "Mantener la sesión abierta", "Continuar con la exposición", "Mantener la interacción en el chat" o "Continuar la transmisión"): solo guarda acuerdos técnicos o de negocio reales; si no hay, devuelve []. Si no hay contenido nuevo o útil, devuelve pocas viñetas o listas vacías; PROHIBIDO inventar relleno.
 5. ${audioOnlyMode
   ? 'AUDIO ADJUNTO DIRECTO: Escucha con máxima atención el clip de audio adjunto y transcribe en "transcript" TODO lo hablado palabra por palabra en su idioma ORIGINAL. Si el clip contiene únicamente silencio o ruido ininteligible sin palabras claras, devuelve "transcript": "" y conserva exactamente el resumen previo sin inventar nada.'
   : 'NO devuelvas campo "transcript" porque el servidor ya conserva la transcripción íntegra.'}
@@ -793,15 +794,16 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
       const data = await response.json();
       let text = '';
       if (Array.isArray(data.segments) && data.segments.length > 0) {
-        // Descartar únicamente segmentos claramente mudos o bucles extremos (sin perder voz baja o inglés técnico)
+        // Filtro estricto anti-alucinaciones ante ruido ambiental o audio lejano/distorsionado
         text = data.segments
           .filter(seg => {
             const noSpeech = Number(seg.no_speech_prob) || 0;
             const logprob = Number(seg.avg_logprob);
             const compression = Number(seg.compression_ratio) || 0;
-            if (noSpeech > 0.90) return false;
-            if (noSpeech > 0.78 && (Number.isNaN(logprob) || logprob < -1.15)) return false;
-            if (compression > 2.8) return false;
+            if (noSpeech > 0.65) return false;
+            if (!Number.isNaN(logprob) && logprob < -0.90) return false;
+            if (noSpeech > 0.45 && (Number.isNaN(logprob) || logprob < -0.65)) return false;
+            if (compression > 2.4) return false;
             return true;
           })
           .map(seg => (seg.text || '').trim())
@@ -1037,8 +1039,8 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
 
     // 1. Transcribir SIEMPRE el nuevo fragmento de audio entrante distinguiendo silencio (HTTP 200) vs fallo (429/timeout)
     if (hasIncomingAudio) {
-      const primaryWhisperModel = config.GROQ_WHISPER_MODEL || 'whisper-large-v3';
-      const fallbackWhisperModel = primaryWhisperModel === 'whisper-large-v3' ? 'whisper-large-v3-turbo' : 'whisper-large-v3';
+      const primaryWhisperModel = config.GROQ_WHISPER_MODEL || 'whisper-large-v3-turbo';
+      const fallbackWhisperModel = primaryWhisperModel === 'whisper-large-v3-turbo' ? 'whisper-large-v3' : 'whisper-large-v3-turbo';
       const whisperPrompt = this.buildWhisperPrompt(cleanMeetingTitle || cleanPreviousContext?.title, baseTranscript);
 
       try {
@@ -2753,18 +2755,18 @@ Responde ÚNICAMENTE con un objeto JSON válido (sin markdown):
         try {
           transcribedText = await this.transcribeWithGroq(audioBuffer, mimeType, {
             timeoutMs: 25000,
-            model: 'whisper-large-v3',
+            model: config.GROQ_WHISPER_MODEL || 'whisper-large-v3-turbo',
             prompt: promptHint,
             language
           });
         } catch (wErr) {
-          console.warn('[AI] Groq Whisper v3 falló:', wErr.message);
+          console.warn('[AI] Groq Whisper primario falló:', wErr.message);
         }
         if (!transcribedText) {
           try {
             transcribedText = await this.transcribeWithGroq(audioBuffer, mimeType, {
               timeoutMs: 18000,
-              model: config.GROQ_WHISPER_MODEL || 'whisper-large-v3-turbo',
+              model: (config.GROQ_WHISPER_MODEL === 'whisper-large-v3' ? 'whisper-large-v3-turbo' : 'whisper-large-v3'),
               prompt: promptHint,
               language
             });

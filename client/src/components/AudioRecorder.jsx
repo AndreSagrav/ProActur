@@ -60,7 +60,7 @@ function normalizeKey(str) {
 }
 
 function isPoisonedClientItem(str) {
-  return /gesti[oó]n de bajas|tr[aá]mites de bajas|bajas administrativas|bajas mencionadas|revisar las bajas|la sesi[oó]n (?:ha |haya )?conclu(?:y[oó]|ido)|finalizaci[oó]n formal de la sesi[oó]n|cierre de reuni[oó]n|cierre definitivo de la sesi[oó]n|cierre de ciclo acad[eé]mico|agradecimientos finales|agradecimiento(?:s)? y cortes[ií]a inicial|comentarios informales de cierre|comentarios de cierre|archivar la sesi[oó]n|transcripci[oó]n actual est[aá] incompleta|despedida y cierre formal|^inicio de la? sesi[oó]n$/i.test(String(str || '').trim());
+  return /gesti[oó]n de bajas|tr[aá]mites de bajas|bajas administrativas|bajas mencionadas|revisar las bajas|la sesi[oó]n (?:ha |haya )?conclu(?:y[oó]|ido)|finalizaci[oó]n formal de la sesi[oó]n|cierre de reuni[oó]n|cierre definitivo de la sesi[oó]n|cierre de ciclo acad[eé]mico|agradecimientos finales|agradecimiento(?:s)? y cortes[ií]a inicial|comentarios informales de cierre|comentarios de cierre|archivar la sesi[oó]n|transcripci[oó]n actual est[aá] incompleta|despedida y cierre formal|^inicio de la? sesi[oó]n$|continuar con la exposici[oó]n|mantener la (?:sesi[oó]n|transmisi[oó]n) abierta|mantener la interacci[oó]n en el chat|continuar la transmisi[oó]n|fomento de interacci[oó]n de la audiencia|mientras el orador formula las preguntas finales|mientras el orador contin[uú]a su intervenci[oó]n/i.test(String(str || '').trim());
 }
 
 function mergeUniqueTextArrays(prevArr = [], nextArr = [], maxItems = 16) {
@@ -448,15 +448,21 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
     }
   };
 
-  // Helper compartido para muestrear PCM a 16kHz en la ventana circular de 35s
+  // Helper compartido para muestrear PCM a 16kHz con promedio anti-aliasing (boxcar filter) en ventana circular de 35s
   const pushDownsampledPcm = (inputSamples, sourceRate, gain = 1) => {
     if (!inputSamples || inputSamples.length === 0) return;
     const downsampleRatio = (sourceRate || 44100) / 16000;
     const newLength = Math.max(1, Math.floor(inputSamples.length / downsampleRatio));
     const downsampled = new Float32Array(newLength);
     for (let i = 0; i < newLength; i++) {
-      const idx = Math.min(inputSamples.length - 1, Math.floor(i * downsampleRatio));
-      downsampled[i] = Math.max(-1, Math.min(1, inputSamples[idx] * gain));
+      const start = Math.floor(i * downsampleRatio);
+      const end = Math.min(inputSamples.length, Math.max(start + 1, Math.floor((i + 1) * downsampleRatio)));
+      let sum = 0;
+      for (let j = start; j < end; j++) {
+        sum += inputSamples[j];
+      }
+      const avg = (sum / (end - start)) * gain;
+      downsampled[i] = Math.max(-1, Math.min(1, avg));
     }
 
     pcmBufferRef.current.push(downsampled);
@@ -532,7 +538,7 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
               const samples = readAudioDataChannelZero(frame);
               let maxPeak = 0;
               let sumSq = 0;
-              const gain = 2.5;
+              const gain = 1.0;
               for (let i = 0; i < samples.length; i++) {
                 const v = Math.abs(Math.max(-1, Math.min(1, samples[i] * gain)));
                 if (v > maxPeak) maxPeak = v;
@@ -627,7 +633,7 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
       analyser.smoothingTimeConstant = 0.2;
       analyserRef.current = analyser;
 
-      // Mezclador único con ganancia diferenciada (x2.5 para micrófonos lejanos, x1.0 digital puro para audio de sistema/pestaña)
+      // Mezclador único con ganancia unitaria limpia (1.0x sin recorte/distorsión PCM)
       const mixBus = audioCtx.createGain();
       mixBus.gain.value = 1.0;
 
@@ -636,7 +642,7 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
         try {
           const src = audioCtx.createMediaStreamSource(s);
           const streamGain = audioCtx.createGain();
-          streamGain.gain.value = s?._isSystemAudio ? 1.0 : 2.5;
+          streamGain.gain.value = 1.0;
           src.connect(streamGain);
           streamGain.connect(mixBus);
         } catch (srcErr) {
@@ -894,7 +900,10 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
         }
       }
       const rms = counted > 0 ? Math.sqrt(sumSq / counted) : 0;
-      pcmHasVoice = peak >= 0.008 || rms >= 0.0025;
+      const isPureSystemAudio = audioSourceRef.current === 'system';
+      pcmHasVoice = isPureSystemAudio
+        ? (peak >= 0.006 || rms >= 0.002)
+        : (peak >= 0.025 && rms >= 0.006);
     }
 
     const hasPcmAudio = drainedSamples > 0 && (pcmHasVoice || forceFlush);
@@ -1152,8 +1161,8 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
   const openPhysicalAudioStreams = async (modeOrDeviceId = selectedDeviceId) => {
     const mobile = isMobileDevice();
     const baseOpts = mobile
-      ? { echoCancellation: true, noiseSuppression: false, autoGainControl: true }
-      : { echoCancellation: false, noiseSuppression: false, autoGainControl: true };
+      ? { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+      : { echoCancellation: false, noiseSuppression: true, autoGainControl: true };
 
     // Primero obtener permiso general o listar dispositivos
     let initialStream = null;
@@ -1202,9 +1211,9 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
       initialStream.getTracks().forEach(t => t.stop());
     }
 
-    // Abrir hasta 2 micrófonos físicos reales distintos (ej. Intel Smart Sound + Logi USB) y mezclarlos
+    // Abrir SOLO 1 micrófono físico real principal para evitar cancelación de fase (comb-filtering)
     for (const mic of realMics) {
-      if (openedStreams.length >= 2) break;
+      if (openedStreams.length >= 1) break;
       const alreadyOpen = openedStreams.some(s => s.getAudioTracks()[0]?.getSettings?.()?.deviceId === mic.deviceId);
       if (alreadyOpen) continue;
       try {
@@ -2210,6 +2219,11 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
                   </button>
                 ))}
               </div>
+              {(audioSource === 'system' || audioSource === 'both') && (
+                <p className="w-full text-[10px] text-cyan-300/80 leading-snug">
+                  Para Zoom/Teams de escritorio: elige &quot;Toda la pantalla&quot; y marca la casilla &quot;Compartir audio del sistema&quot;.
+                </p>
+              )}
             </div>
           )}
         </div>
@@ -2353,7 +2367,7 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
                         }}
                         className="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-[11px] text-slate-200 focus:outline-none focus:border-indigo-500"
                       >
-                        <option value="auto-mix">🎙️ Automático (Micrófonos reales + Ganancia x2.5)</option>
+                        <option value="auto-mix">🎙️ Automático (Micrófono principal limpio)</option>
                         {audioInputDevices.map((d, i) => (
                           <option key={d.deviceId || i} value={d.deviceId}>
                             {isVirtualOrSilentMic(d.label) ? `⚠️ ${d.label} (Virtual)` : (d.label || `Micrófono ${i + 1}`)}
@@ -2694,14 +2708,47 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
                 <div className="bg-slate-950/85 border border-indigo-500/25 rounded-3xl p-5 sm:p-6 shadow-xl flex flex-col justify-between min-h-[220px]">
                   <div className="space-y-3">
                     <div className="border-b border-slate-800 pb-3">
-                      <div className="flex items-center gap-2 text-indigo-300 font-bold text-sm">
-                        <FileText className="w-4 h-4 text-indigo-400" />
-                        <span>Resumen Ejecutivo en Vivo</span>
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 text-indigo-300 font-bold text-sm">
+                          <FileText className="w-4 h-4 text-indigo-400" />
+                          <span>Resumen Ejecutivo en Vivo</span>
+                        </div>
+                        {(liveSummary || liveDecisions.length > 0 || liveTranscript) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setLiveSummary('');
+                              setLiveTopics([]);
+                              setLiveDecisions([]);
+                              setLiveActionItems([]);
+                              setLiveAdvice([]);
+                              stateRef.current = {
+                                ...stateRef.current,
+                                summary: '',
+                                topics: [],
+                                decisions: [],
+                                actionItems: [],
+                                advice: []
+                              };
+                            }}
+                            className="px-2 py-0.5 rounded-lg text-[10px] font-bold bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition-colors"
+                            title="Limpiar el resumen actual para regenerar desde lo más reciente"
+                          >
+                            Limpiar
+                          </button>
+                        )}
                       </div>
                       <p className="text-[11px] text-indigo-400/80 mt-1 font-medium">
                         Síntesis incremental generada en tiempo real
                       </p>
                     </div>
+
+                    {liveTranscript && (
+                      <div className="px-3 py-2 rounded-xl bg-slate-900/80 border border-emerald-500/20 text-[11px] text-emerald-200/90 leading-snug">
+                        <span className="font-bold text-emerald-400">🎙️ Último texto transcrito: </span>
+                        <span>{liveTranscript.trim().slice(-160)}</span>
+                      </div>
+                    )}
 
                     {liveSummary ? (
                       <div className="space-y-3">
@@ -2837,6 +2884,11 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
                   </div>
                 </div>
               </div>
+              {(audioSource === 'system' || audioSource === 'both') && (
+                <p className="w-full text-[10px] text-cyan-300/80 leading-snug">
+                  Para Zoom/Teams de escritorio: elige &quot;Toda la pantalla&quot; y marca la casilla &quot;Compartir audio del sistema&quot;.
+                </p>
+              )}
             </div>
           )}
         </div>
