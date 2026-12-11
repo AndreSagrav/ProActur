@@ -4,7 +4,7 @@ import MarkdownText from './MarkdownText';
 import {
   Mic, Square, Play, Upload, FileText, Loader2, Sparkles, Volume2, AlertCircle,
   CheckCircle2, CheckSquare, Clock, Zap, Brain, ShieldAlert, ArrowRight,
-  RotateCcw, ShieldCheck, Trash2, PenTool, Keyboard, BookOpen, Globe, ExternalLink, Monitor
+  RotateCcw, ShieldCheck, Trash2, PenTool, Keyboard, BookOpen, Globe, ExternalLink, Monitor, Download
 } from 'lucide-react';
 
 import {
@@ -13,7 +13,8 @@ import {
   saveLiveSessionSnapshot,
   checkUnfinalizedRecording,
   recoverUnfinalizedAudio,
-  clearEmergencyRecording
+  clearEmergencyRecording,
+  downloadEmergencyAudio
 } from '../utils/audioStorage';
 
 const API = import.meta.env.VITE_API_URL || '';
@@ -112,7 +113,20 @@ function appendTranscriptSafely(base, delta) {
 }
 
 // Genera un archivo WAV RIFF PCM 16-bit mono estándar a partir de muestras float (-1.0 a 1.0)
-function encodePcmToWav(samples, sampleRate = 16000) {
+function encodePcmToWav(samples, sampleRate = 16000, opts = {}) {
+  const { normalize = true } = opts || {};
+  let gain = 1.0;
+  if (normalize && samples.length > 0) {
+    let peak = 0;
+    for (let i = 0; i < samples.length; i++) {
+      const a = Math.abs(samples[i]);
+      if (a > peak) peak = a;
+    }
+    if (peak >= 0.006) {
+      gain = Math.min(4.5, Math.max(1.0, 0.72 / peak));
+    }
+  }
+
   const buffer = new ArrayBuffer(44 + samples.length * 2);
   const view = new DataView(buffer);
 
@@ -135,10 +149,15 @@ function encodePcmToWav(samples, sampleRate = 16000) {
   view.setUint32(36, 0x64617461, false); // "data"
   view.setUint32(40, samples.length * 2, true);
 
-  // Muestras PCM 16-bit con clamping
+  // Muestras PCM 16-bit con limitador suave (soft-knee tanh) sin recorte duro
+  const normTanh = Math.tanh(1.1);
   let offset = 44;
   for (let i = 0; i < samples.length; i++) {
-    const s = Math.max(-1, Math.min(1, samples[i]));
+    let s = samples[i] * gain;
+    if (Math.abs(s) > 0.85) {
+      s = Math.tanh(s * 1.1) / normTanh;
+    }
+    s = Math.max(-1, Math.min(1, s));
     view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
     offset += 2;
   }
@@ -218,12 +237,12 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
 
   const mediaRecorderRef = useRef(null);
   const audioChunksRef = useRef([]);
-  const segmentRecorderRef = useRef(null);
-  const segmentChunksRef = useRef([]);
-  const segmentStreamRef = useRef(null);
+  const webmHeaderChunkRef = useRef(null);
   const maxCycleAudioLevelRef = useRef(0);
   const lastUiLevelUpdateRef = useRef(0);
   const [lastSentAudioUrl, setLastSentAudioUrl] = useState(null);
+  const [lastClipInfo, setLastClipInfo] = useState('');
+  const [downloadingAudio, setDownloadingAudio] = useState(false);
   const [isPlayingClip, setIsPlayingClip] = useState(false);
   const [activeAudioLabel, setActiveAudioLabel] = useState('');
   const lastSentAudioUrlRef = useRef(null);
@@ -438,9 +457,6 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
         try { workerTimerRef.current.terminate(); } catch (_) {}
       }
       if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
-      if (segmentRecorderRef.current && segmentRecorderRef.current.state !== 'inactive') {
-        try { segmentRecorderRef.current.onstop = null; segmentRecorderRef.current.stop(); } catch (_) {}
-      }
       if (previewAudioElRef.current) {
         try { previewAudioElRef.current.pause(); previewAudioElRef.current.src = ''; } catch (_) {}
       }
@@ -902,9 +918,8 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
     maxCycleAudioLevelRef.current = 0;
 
     isAnalyzingRef.current = true;
-    const seg = await rotateAndExtractSegmentBlob();
 
-    // Drenar PCM como respaldo y referencia de actividad vocal
+    // Drenar PCM a 16kHz (probado 100% compatible con Groq Whisper y Gemini Audio)
     let drainedChunks = [];
     let drainedSamples = 0;
     if (pcmBufferRef.current && pcmBufferRef.current.length > 0) {
@@ -919,16 +934,16 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
       }
     }
 
-    // VAD en cliente (detección de silencio real): ahorra 40-60% de cuota gratuita y evita alucinaciones de Whisper
+    // VAD equilibrado en cliente: protege cuota en silencio total pero nunca descarta voz suave de Zoom/altavoces
     let pcmHasVoice = false;
+    let clipPeak = 0;
     if (drainedSamples > 0) {
-      let peak = 0;
       let sumSq = 0;
       let counted = 0;
       for (const chunk of drainedChunks) {
         for (let i = 0; i < chunk.length; i += 4) {
           const v = Math.abs(chunk[i]);
-          if (v > peak) peak = v;
+          if (v > clipPeak) clipPeak = v;
           sumSq += v * v;
           counted++;
         }
@@ -936,18 +951,17 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
       const rms = counted > 0 ? Math.sqrt(sumSq / counted) : 0;
       const isPureSystemAudio = audioSourceRef.current === 'system';
       pcmHasVoice = isPureSystemAudio
-        ? (peak >= 0.006 || rms >= 0.002)
-        : (peak >= 0.025 && rms >= 0.006);
+        ? (clipPeak >= 0.004 || rms >= 0.0015)
+        : (clipPeak >= 0.010 || rms >= 0.003);
     }
 
     const isPureSystemAudio = audioSourceRef.current === 'system';
-    const hasVoiceActivity = pcmHasVoice || cyclePeakLevel >= (isPureSystemAudio ? 2 : 5);
-    const hasSegmentAudio = Boolean(seg && seg.blob && seg.blob.size >= 1200 && (hasVoiceActivity || forceFlush));
-    const hasPcmAudio = !hasSegmentAudio && drainedSamples > (forceFlush ? 4000 : 8000) && (hasVoiceActivity || forceFlush);
-    const hasWebmFallback = !hasSegmentAudio && !hasPcmAudio && !drainedSamples && audioChunksRef.current && audioChunksRef.current.length > 0;
+    const hasVoiceActivity = pcmHasVoice || cyclePeakLevel >= (isPureSystemAudio ? 2 : 3);
+    const hasPcmAudio = drainedSamples > (forceFlush ? 4000 : 8000) && (hasVoiceActivity || forceFlush);
+    const hasWebmFallback = !hasPcmAudio && !drainedSamples && audioChunksRef.current && audioChunksRef.current.length > 0 && (hasVoiceActivity || forceFlush);
 
     // Si el bloque fue silencio puro y no hay texto ni notas nuevas, omitir envío a la nube para ahorrar cuota
-    if ((drainedSamples > 0 || seg?.blob) && !hasVoiceActivity && !forceFlush && speechDelta.length < 3 && userNotesText.length < 3) {
+    if (drainedSamples > 0 && !hasVoiceActivity && !forceFlush && speechDelta.length < 3 && userNotesText.length < 3) {
       isAnalyzingRef.current = false;
       lastLiveAnalysisTimeRef.current = Date.now();
       setLiveStatusMessage('🔇 Silencio detectado — esperando voz (cuota protegida)');
@@ -986,7 +1000,7 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
       return;
     }
 
-    if (!hasSegmentAudio && !hasPcmAudio && !hasWebmFallback && speechDelta.length < 3 && currentFullTranscript.length < 3 && userNotesText.length < 3) {
+    if (!hasPcmAudio && !hasWebmFallback && speechDelta.length < 3 && currentFullTranscript.length < 3 && userNotesText.length < 3) {
       isAnalyzingRef.current = false;
       setLiveStatusMessage('🎙️ Escuchando... habla al micrófono o escribe notas para generar apuntes.');
       return;
@@ -1021,28 +1035,7 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
         }
       };
 
-      if (hasSegmentAudio) {
-        try {
-          if (lastSentAudioUrlRef.current) {
-            try { URL.revokeObjectURL(lastSentAudioUrlRef.current); } catch (_) {}
-          }
-          const nextUrl = URL.createObjectURL(seg.blob);
-          lastSentAudioUrlRef.current = nextUrl;
-          setLastSentAudioUrl(nextUrl);
-
-          const segBuf = await seg.blob.arrayBuffer();
-          const bytes = new Uint8Array(segBuf);
-          let binary = '';
-          const chunkSize = 8192;
-          for (let i = 0; i < bytes.length; i += chunkSize) {
-            binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
-          }
-          payload.audioBase64 = btoa(binary);
-          payload.audioMimeType = (seg.mimeType || 'audio/webm').split(';')[0].trim() || 'audio/webm';
-        } catch (segErr) {
-          console.warn('[Segment Audio Packing Warn]:', segErr.message);
-        }
-      } else if (hasPcmAudio) {
+      if (hasPcmAudio) {
         try {
           const flatSamples = new Float32Array(drainedSamples);
           let offset = 0;
@@ -1050,7 +1043,16 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
             flatSamples.set(chunk, offset);
             offset += chunk.length;
           }
-          const wavBuffer = encodePcmToWav(flatSamples, 16000);
+          const wavBuffer = encodePcmToWav(flatSamples, 16000, { normalize: true });
+          const wavBlob = new Blob([wavBuffer], { type: 'audio/wav' });
+          if (lastSentAudioUrlRef.current) {
+            try { URL.revokeObjectURL(lastSentAudioUrlRef.current); } catch (_) {}
+          }
+          const nextUrl = URL.createObjectURL(wavBlob);
+          lastSentAudioUrlRef.current = nextUrl;
+          setLastSentAudioUrl(nextUrl);
+          setLastClipInfo(`WAV 16kHz · señal ${Math.min(100, Math.round(clipPeak * 100))}%`);
+
           const bytes = new Uint8Array(wavBuffer);
           let binary = '';
           const chunkSize = 8192;
@@ -1062,12 +1064,24 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
         } catch (packErr) {
           console.warn('[PCM WAV Packing Warn]:', packErr.message);
         }
-      } else if (hasWebmFallback && currentFullTranscript.length < 20) {
+      } else if (hasWebmFallback) {
         try {
           const recordedMime = mediaRecorderRef.current?.mimeType || getSupportedAudioMimeType();
           const recentChunks = audioChunksRef.current.slice(-12);
-          const smallBlob = new Blob(recentChunks, { type: recordedMime });
+          const headerChunk = webmHeaderChunkRef.current;
+          const chunksToPack = (headerChunk && recentChunks[0] !== headerChunk)
+            ? [headerChunk, ...recentChunks]
+            : recentChunks;
+          const smallBlob = new Blob(chunksToPack, { type: recordedMime });
           if (smallBlob.size > 500 && smallBlob.size < 2500000) {
+            if (lastSentAudioUrlRef.current) {
+              try { URL.revokeObjectURL(lastSentAudioUrlRef.current); } catch (_) {}
+            }
+            const nextUrl = URL.createObjectURL(smallBlob);
+            lastSentAudioUrlRef.current = nextUrl;
+            setLastSentAudioUrl(nextUrl);
+            setLastClipInfo('WebM fallback');
+
             const arrayBuf = await smallBlob.arrayBuffer();
             const bytes = new Uint8Array(arrayBuf);
             let binary = '';
@@ -1166,8 +1180,8 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
       const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
       if (deltaWords > 0) {
         setLiveStatusMessage(`✓ Notas al día (${timeStr})${engineLabel} • +${deltaWords} pal. (${wordsCount} total)`);
-      } else if (hasPcmAudio) {
-        setLiveStatusMessage(`⚠️ Audio sin voz transcrita (${timeStr}) • ${wordsCount} pal. — verifica fuente/volumen`);
+      } else if (hasPcmAudio || hasWebmFallback) {
+        setLiveStatusMessage(`⚠️ Sin voz inteligible (${timeStr}) • ${wordsCount} pal. — pulsa "🔊 Oír clip" para verificar audio`);
       } else {
         setLiveStatusMessage(`✓ Notas al día (${timeStr}) • ${wordsCount} palabras transcritas`);
       }
@@ -1312,7 +1326,9 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
         noiseSuppression: false,
         autoGainControl: false
       },
-      systemAudio: 'include'
+      systemAudio: 'include',
+      surfaceSwitching: 'include',
+      monitorTypeSurfaces: 'include'
     });
     // IMPORTANTE en Chrome/Opera Windows: NO llamar track.stop() en video porque mata el stream de audio del sistema.
     // Solo deshabilitamos la captura de frames (enabled = false) y detenemos los tracks al finalizar.
@@ -1326,108 +1342,31 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
     const audioOnlyStream = new MediaStream(audioTracks);
     audioOnlyStream._isSystemAudio = true;
     audioOnlyStream._companionVideoTracks = videoTracks;
+    audioOnlyStream._parentDisplayStream = displayStream;
     const label = audioTracks[0]?.label || 'Audio del Sistema / Pestaña';
     return { stream: audioOnlyStream, label };
   };
 
   const stopAllCaptureStreams = () => {
     stopDirectTrackProcessors();
-    if (segmentRecorderRef.current && segmentRecorderRef.current.state !== 'inactive') {
-      try {
-        segmentRecorderRef.current.onstop = null;
-        segmentRecorderRef.current.stop();
-      } catch (_) {}
-    }
-    segmentRecorderRef.current = null;
-    segmentChunksRef.current = [];
-    segmentStreamRef.current = null;
+    webmHeaderChunkRef.current = null;
     if (activeStreamRef.current) {
       try { activeStreamRef.current._companionVideoTracks?.forEach(t => t.stop()); } catch (_) {}
+      try { activeStreamRef.current._parentDisplayStream?.getTracks?.()?.forEach(t => t.stop()); } catch (_) {}
       try { activeStreamRef.current.getTracks().forEach(t => t.stop()); } catch (_) {}
       activeStreamRef.current = null;
     }
     if (extraStreamsRef.current && extraStreamsRef.current.length > 0) {
       for (const s of extraStreamsRef.current) {
         try { s._companionVideoTracks?.forEach(t => t.stop()); } catch (_) {}
+        try { s._parentDisplayStream?.getTracks?.()?.forEach(t => t.stop()); } catch (_) {}
         try { s.getTracks().forEach(t => t.stop()); } catch (_) {}
       }
       extraStreamsRef.current = [];
     }
   };
 
-  // Inicia un MediaRecorder nativo (hilo C++ Opus) dedicado al bloque actual de ~12s con cabecera completa
-  const startSegmentRecorder = (stream) => {
-    if (!stream || !isRecordingRef.current) return;
-    if (segmentRecorderRef.current && segmentRecorderRef.current.state !== 'inactive') {
-      try {
-        segmentRecorderRef.current.onstop = null;
-        segmentRecorderRef.current.stop();
-      } catch (_) {}
-    }
-    segmentStreamRef.current = stream;
-    segmentChunksRef.current = [];
-    const preferredMime = getSupportedAudioMimeType();
-    let segRec;
-    try {
-      segRec = new MediaRecorder(stream, { mimeType: preferredMime });
-    } catch (_) {
-      segRec = new MediaRecorder(stream);
-    }
-    segRec.ondataavailable = (e) => {
-      if (e.data && e.data.size > 0) {
-        segmentChunksRef.current.push(e.data);
-      }
-    };
-    segRec.onerror = (e) => console.warn('[SegmentRecorder Warn]', e);
-    segmentRecorderRef.current = segRec;
-    try {
-      segRec.start();
-    } catch (startErr) {
-      console.warn('[SegmentRecorder Start Warn]', startErr);
-    }
-  };
-
-  // Cierra el bloque actual para obtener un WebM/Opus íntegro y reinicia de inmediato el siguiente bloque
-  const rotateAndExtractSegmentBlob = () => {
-    return new Promise((resolve) => {
-      const rec = segmentRecorderRef.current;
-      const stream = segmentStreamRef.current;
-      if (!rec || rec.state === 'inactive') {
-        if (stream && isRecordingRef.current) startSegmentRecorder(stream);
-        resolve(null);
-        return;
-      }
-
-      const chunks = segmentChunksRef.current;
-      const mimeType = rec.mimeType || getSupportedAudioMimeType() || 'audio/webm';
-      let settled = false;
-
-      const finalize = () => {
-        if (settled) return;
-        settled = true;
-        if (stream && isRecordingRef.current) {
-          startSegmentRecorder(stream);
-        }
-        const blob = chunks.length > 0 ? new Blob(chunks, { type: mimeType }) : null;
-        resolve(blob && blob.size > 0 ? { blob, mimeType } : null);
-      };
-
-      const safetyTimer = setTimeout(finalize, 600);
-      rec.onstop = () => {
-        clearTimeout(safetyTimer);
-        finalize();
-      };
-
-      try {
-        rec.stop();
-      } catch (_) {
-        clearTimeout(safetyTimer);
-        finalize();
-      }
-    });
-  };
-
-  // Crea e inicia la captura sobre uno o varios streams
+  // Crea e inicia la captura sobre uno o varios streams con un solo MediaRecorder limpio para Caja Negra
   const attachRecorderToStream = async (inputStreams, analysisIntervalMs) => {
     const rawStreams = Array.isArray(inputStreams) ? inputStreams : [inputStreams];
     extraStreamsRef.current = rawStreams;
@@ -1447,16 +1386,19 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
       mediaRecorder = new MediaRecorder(recorderStream);
     }
     mediaRecorderRef.current = mediaRecorder;
-    startSegmentRecorder(recorderStream);
 
     mediaRecorder.ondataavailable = (e) => {
       if (e.data && e.data.size > 0) {
+        const activeMime = mediaRecorder.mimeType || preferredMime || e.data.type || 'audio/webm';
+        if (!webmHeaderChunkRef.current) {
+          webmHeaderChunkRef.current = e.data;
+        }
         // Ventana rodante de 30s en RAM para evitar consumo excesivo de memoria en jornadas de 8-12h
         audioChunksRef.current.push(e.data);
         if (audioChunksRef.current.length > 30) {
           audioChunksRef.current.shift();
         }
-        appendAudioChunk(e.data);
+        appendAudioChunk(e.data, activeMime);
       }
 
       // Impulso desde el hardware de audio: NO sufre throttling cuando Chrome/Edge está minimizado
@@ -1598,6 +1540,7 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
       pcmBufferRef.current = [];
       pcmSampleCountRef.current = 0;
       audioChunksRef.current = [];
+      if (!isResuming) webmHeaderChunkRef.current = null;
       lastLiveAnalysisTimeRef.current = Date.now();
       lastCheckpointTimeRef.current = 0;
       autoSwitchedRef.current = false;
@@ -1614,8 +1557,11 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
         userNotes: restoredUserNotes
       };
 
-      // Inicializar la caja negra en IndexedDB y preservar snapshot si se reanudó
-      await initEmergencyRecording(isResuming ? restoredTitle : meetingTitle, sessionId);
+      // Inicializar la caja negra en IndexedDB conservando chunks de audio si se está reanudando
+      await initEmergencyRecording(isResuming ? restoredTitle : meetingTitle, sessionId, {
+        preserveChunks: isResuming,
+        mimeType: getSupportedAudioMimeType()
+      });
       if (isResuming) {
         await saveLiveSessionSnapshot({
           id: sessionId,
@@ -1729,7 +1675,7 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
 
       // 1. Silent Audio Loop en elemento HTML5 (mantiene el proceso de audio vivo en segundo plano)
       try {
-        const silentBuffer = encodePcmToWav(new Float32Array(16000), 16000);
+        const silentBuffer = encodePcmToWav(new Float32Array(16000), 16000, { normalize: false });
         const silentBlob = new Blob([silentBuffer], { type: 'audio/wav' });
         const silentUrl = URL.createObjectURL(silentBlob);
         const audioEl = new Audio(silentUrl);
@@ -1908,6 +1854,7 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
       lastSentAudioUrlRef.current = null;
     }
     setLastSentAudioUrl(null);
+    setLastClipInfo('');
     setIsPlayingClip(false);
     setActiveAudioLabel('');
     stopAllCaptureStreams();
@@ -2037,6 +1984,22 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
     await clearEmergencyRecording();
     try { localStorage.removeItem('proactur_live_snapshot_backup'); } catch (_) {}
     setHasRecoverableAudio(false);
+  };
+
+  const handleDownloadEmergencyAudio = async () => {
+    if (downloadingAudio) return;
+    setDownloadingAudio(true);
+    try {
+      const res = await downloadEmergencyAudio('rescate_reunion_proactur');
+      if (res.ok) {
+        const mb = (res.sizeBytes / (1024 * 1024)).toFixed(2);
+        setLiveStatusMessage(`⬇️ Audio descargado (${mb} MB, ${res.chunkCount} seg.): ${res.filename}`);
+      } else {
+        setError('No hay audio acumulado suficiente en Caja Negra para descargar todavía.');
+      }
+    } finally {
+      setDownloadingAudio(false);
+    }
   };
 
   // Reanudar grabación continua sobre una sesión previa guardada en caja negra / nube
@@ -2213,7 +2176,7 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 w-full pt-1">
+          <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 w-full pt-1">
             <button
               type="button"
               onClick={handleResumeUnfinalized}
@@ -2231,6 +2194,15 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
             >
               {recovering ? <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" /> : <Sparkles className="w-3.5 h-3.5 shrink-0" />}
               <span className="truncate">Recuperar Minuta</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleDownloadEmergencyAudio}
+              disabled={recovering || downloadingAudio}
+              className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-cyan-600/90 hover:bg-cyan-500 text-white shadow transition-all"
+            >
+              {downloadingAudio ? <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" /> : <Download className="w-3.5 h-3.5 shrink-0" />}
+              <span className="truncate">Descargar Audio</span>
             </button>
             <button
               type="button"
@@ -2459,6 +2431,16 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
 
                   {/* Estado de la Grabacion / Caja Negra */}
                   <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={handleDownloadEmergencyAudio}
+                      disabled={downloadingAudio}
+                      className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-300 border border-cyan-500/30 text-xs font-bold whitespace-nowrap transition-colors"
+                      title="Descargar el audio crudo guardado en Caja Negra sin detener la grabación"
+                    >
+                      {downloadingAudio ? <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" /> : <Download className="w-3.5 h-3.5 shrink-0" />}
+                      <span>Audio</span>
+                    </button>
                     <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 text-xs font-bold whitespace-nowrap">
                       <ShieldCheck className="w-4 h-4 shrink-0" />
                       <span>Caja Negra Activa</span>
@@ -2507,7 +2489,12 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
                     </div>
                   </div>
 
-                  {audioInputDevices.length > 0 && (
+                  {audioSource === 'system' ? (
+                    <div className="flex items-center gap-2 pt-2 border-t border-slate-800/70 text-[11px] text-cyan-300 font-semibold">
+                      <Monitor className="w-3.5 h-3.5 shrink-0" />
+                      <span>Capturando audio digital directo del sistema / pestaña ({activeAudioLabel || 'Zoom / Meet / Teams'})</span>
+                    </div>
+                  ) : audioInputDevices.length > 0 && (
                     <div className="flex flex-col sm:flex-row sm:items-center gap-2 pt-2 border-t border-slate-800/70">
                       <label className="text-[11px] text-slate-400 font-semibold shrink-0">
                         Micrófono activo:
@@ -2884,8 +2871,13 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
                           <button
                             type="button"
                             onClick={() => {
+                              const freshId = 'meet_live_' + Date.now();
+                              const freshCreatedAt = new Date().toISOString();
+                              sessionMeetingIdRef.current = freshId;
+                              sessionCreatedAtRef.current = freshCreatedAt;
                               fullTranscriptRef.current = '';
                               speechDeltaRef.current = '';
+                              liveAiTitleRef.current = '';
                               setLiveTranscript('');
                               setLiveInterim('');
                               setLiveSummary('');
@@ -2902,10 +2894,21 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
                                 actionItems: [],
                                 advice: []
                               };
-                              try { localStorage.removeItem('proactur_live_snapshot_backup'); } catch (_) {}
+                              saveLiveSessionSnapshot({
+                                id: freshId,
+                                createdAt: freshCreatedAt,
+                                title: meetingTitle || 'Sesión en Vivo',
+                                summary: '',
+                                keyTopics: [],
+                                keyDecisions: [],
+                                actionItems: [],
+                                proactiveAdvice: [],
+                                transcript: '',
+                                userNotes: [userLiveNotes, externalNotesRef.current].filter(Boolean).join('\n\n')
+                              }).catch(() => {});
                             }}
                             className="px-2 py-0.5 rounded-lg text-[10px] font-bold bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition-colors"
-                            title="Limpiar el resumen actual para regenerar desde lo más reciente"
+                            title="Limpiar el resumen actual y empezar bloque limpio (conservando el audio en Caja Negra)"
                           >
                             Limpiar
                           </button>
@@ -2924,36 +2927,41 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
                             <span>{liveTranscript ? liveTranscript.trim().slice(-160) : 'Esperando voz clara...'}</span>
                           </div>
                           {lastSentAudioUrl && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                try {
-                                  if (previewAudioElRef.current) {
-                                    previewAudioElRef.current.pause();
-                                  }
-                                  if (isPlayingClip) {
+                            <div className="shrink-0 flex flex-col items-end gap-1">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  try {
+                                    if (previewAudioElRef.current) {
+                                      previewAudioElRef.current.pause();
+                                    }
+                                    if (isPlayingClip) {
+                                      setIsPlayingClip(false);
+                                      return;
+                                    }
+                                    const a = new Audio(lastSentAudioUrl);
+                                    previewAudioElRef.current = a;
+                                    setIsPlayingClip(true);
+                                    a.onended = () => setIsPlayingClip(false);
+                                    a.onerror = () => setIsPlayingClip(false);
+                                    a.play().catch(() => setIsPlayingClip(false));
+                                  } catch (_) {
                                     setIsPlayingClip(false);
-                                    return;
                                   }
-                                  const a = new Audio(lastSentAudioUrl);
-                                  previewAudioElRef.current = a;
-                                  setIsPlayingClip(true);
-                                  a.onended = () => setIsPlayingClip(false);
-                                  a.onerror = () => setIsPlayingClip(false);
-                                  a.play().catch(() => setIsPlayingClip(false));
-                                } catch (_) {
-                                  setIsPlayingClip(false);
-                                }
-                              }}
-                              className={`shrink-0 px-2 py-1 rounded-lg text-[10px] font-bold border transition-colors ${
-                                isPlayingClip
-                                  ? 'bg-emerald-600 text-white border-emerald-400'
-                                  : 'bg-slate-800 hover:bg-slate-700 text-emerald-300 border-emerald-500/30'
-                              }`}
-                              title="Escuchar el fragmento exacto de audio que recibió Whisper en el último ciclo"
-                            >
-                              {isPlayingClip ? '⏹️ Detener' : '🔊 Oír clip'}
-                            </button>
+                                }}
+                                className={`px-2 py-1 rounded-lg text-[10px] font-bold border transition-colors ${
+                                  isPlayingClip
+                                    ? 'bg-emerald-600 text-white border-emerald-400'
+                                    : 'bg-slate-800 hover:bg-slate-700 text-emerald-300 border-emerald-500/30'
+                                }`}
+                                title="Escuchar el fragmento exacto WAV/WebM que recibió Whisper en el último ciclo"
+                              >
+                                {isPlayingClip ? '⏹️ Detener' : '🔊 Oír clip'}
+                              </button>
+                              {lastClipInfo && (
+                                <span className="text-[9px] text-slate-400 font-mono">{lastClipInfo}</span>
+                              )}
+                            </div>
                           )}
                         </div>
                       </div>

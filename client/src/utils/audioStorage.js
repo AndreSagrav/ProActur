@@ -30,18 +30,26 @@ function openDB() {
   return openSpecificDB(CURRENT_DB);
 }
 
-export async function initEmergencyRecording(title = '', sessionId = null) {
+export async function initEmergencyRecording(title = '', sessionId = null, options = {}) {
   try {
+    const { preserveChunks = false, mimeType = 'audio/webm' } = options || {};
     const db = await openDB();
     const tx = db.transaction([STORE_CHUNKS, STORE_META], 'readwrite');
-    tx.objectStore(STORE_CHUNKS).clear();
-    tx.objectStore(STORE_META).delete('liveSnapshot');
+    if (!preserveChunks) {
+      tx.objectStore(STORE_CHUNKS).clear();
+      tx.objectStore(STORE_META).delete('headerChunk');
+      tx.objectStore(STORE_META).delete('liveSnapshot');
+    }
     tx.objectStore(STORE_META).put({
       id: sessionId || ('meet_live_' + Date.now()),
       startTime: Date.now(),
       title,
+      mimeType,
       recovered: false
     }, 'activeSession');
+    if (mimeType) {
+      tx.objectStore(STORE_META).put(mimeType, 'mimeType');
+    }
     return true;
   } catch (err) {
     console.warn('[Storage] Error iniciando caja negra:', err);
@@ -91,18 +99,28 @@ export async function getLiveSessionSnapshot() {
   }
 }
 
-export async function appendAudioChunk(chunkBlob) {
+export async function appendAudioChunk(chunkBlob, mimeType = '') {
   try {
     const db = await openDB();
     const tx = db.transaction([STORE_CHUNKS, STORE_META], 'readwrite');
     const store = tx.objectStore(STORE_CHUNKS);
-    store.add(chunkBlob);
-    tx.objectStore(STORE_META).put({ lastUpdated: Date.now() }, 'lastPing');
+    const metaStore = tx.objectStore(STORE_META);
 
-    // Ventana rodante de hasta 1800 chunks (~30 min de audio crudo reciente) para evitar saturar disco en jornadas de 8-12h
+    const headerReq = metaStore.get('headerChunk');
+    headerReq.onsuccess = () => {
+      if (!headerReq.result) {
+        metaStore.put(chunkBlob, 'headerChunk');
+        if (mimeType) metaStore.put(mimeType, 'mimeType');
+      }
+    };
+
+    store.add(chunkBlob);
+    metaStore.put({ lastUpdated: Date.now() }, 'lastPing');
+
+    // Ventana rodante de hasta 14400 chunks (~4 horas de Opus crudo); headerChunk en metadata conserva siempre la cabecera WebM EBML
     const countReq = store.count();
     countReq.onsuccess = () => {
-      if (countReq.result > 1800) {
+      if (countReq.result > 14400) {
         const cursorReq = store.openCursor();
         cursorReq.onsuccess = (ev) => {
           const cursor = ev.target.result;
@@ -182,22 +200,40 @@ export async function recoverUnfinalizedAudio() {
       const getAllChunks = chunksStore.getAll();
       const metaReq = metaStore.get('activeSession');
       const snapReq = metaStore.get('liveSnapshot');
+      const headerReq = metaStore.get('headerChunk');
+      const mimeReq = metaStore.get('mimeType');
 
       const recovery = await new Promise((resolve, reject) => {
         tx.oncomplete = () => {
           const chunks = getAllChunks.result || [];
           const meta = metaReq.result || {};
           const snapshot = snapReq.result || null;
+          const headerChunk = headerReq.result || null;
+          const storedMime = mimeReq.result || '';
           if (chunks.length === 0 && !snapshot) {
             resolve(null);
             return;
           }
-          const combinedBlob = chunks.length > 0 ? new Blob(chunks, { type: 'audio/webm' }) : null;
+          const effectiveMime = storedMime || meta.mimeType || chunks[0]?.type || 'audio/webm';
+          let assembledChunks = chunks;
+          if (
+            chunks.length >= 14399 &&
+            headerChunk &&
+            chunks[0] !== headerChunk &&
+            chunks[0]?.size !== headerChunk.size
+          ) {
+            assembledChunks = [headerChunk, ...chunks];
+          }
+          const combinedBlob = assembledChunks.length > 0
+            ? new Blob(assembledChunks, { type: effectiveMime })
+            : null;
           resolve({
             blob: combinedBlob,
             snapshot,
             title: snapshot?.title || meta.title || 'Reunión Recuperada de Caja Negra',
-            startTime: meta.startTime
+            startTime: meta.startTime,
+            chunkCount: chunks.length,
+            mimeType: effectiveMime
           });
         };
         tx.onerror = () => reject(tx.error);
@@ -228,5 +264,37 @@ export async function clearEmergencyRecording() {
         tx.objectStore(STORE_META).clear();
       }
     } catch (_) {}
+  }
+}
+
+export async function downloadEmergencyAudio(filenamePrefix = 'rescate_reunion_proactur') {
+  try {
+    const recovered = await recoverUnfinalizedAudio();
+    if (!recovered?.blob || recovered.blob.size < 200) {
+      return { ok: false, reason: 'empty', chunkCount: 0, sizeBytes: 0 };
+    }
+    const mime = String(recovered.mimeType || recovered.blob.type || 'audio/webm').toLowerCase();
+    const ext = mime.includes('mp4') ? 'mp4' : (mime.includes('ogg') ? 'ogg' : 'webm');
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const filename = `${filenamePrefix}_${stamp}.${ext}`;
+    const url = URL.createObjectURL(recovered.blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => {
+      try { URL.revokeObjectURL(url); } catch (_) {}
+    }, 15000);
+    return {
+      ok: true,
+      sizeBytes: recovered.blob.size,
+      chunkCount: recovered.chunkCount || 0,
+      filename
+    };
+  } catch (err) {
+    console.warn('[Storage] Error descargando audio de emergencia:', err);
+    return { ok: false, reason: err?.message || 'error', chunkCount: 0, sizeBytes: 0 };
   }
 }

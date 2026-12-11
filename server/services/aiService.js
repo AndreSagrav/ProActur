@@ -328,6 +328,10 @@ Debes responder ÚNICAMENTE con un objeto JSON válido (sin markdown, sin bloque
       /^m[úu]sica$/i,
       /^\[(?:m[úu]sica|music|applause|aplausos|silence|silencio|laughter)\]$/i,
       /^tla[-\s]?tv$/i,
+      /\bsose\s+of\s+this\b/i,
+      /\bfor\s+the\s+musical\s+service\b/i,
+      /\bthe\s+lord\s+has\s+fulfilled\b/i,
+      /\btla[-\s]?tv\b/i,
       /^[\s.,…\-_!?¡¿]+$/
     ];
     if (globalHallucinations.some(p => p.test(cleaned))) return '';
@@ -789,15 +793,15 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
       const data = await response.json();
       let text = '';
       if (Array.isArray(data.segments) && data.segments.length > 0) {
-        // Filtro estricto anti-alucinaciones ante ruido ambiental o audio lejano/distorsionado
+        // Filtro equilibrado: bloquea bucles/silencios sin descartar inglés técnico con acento
         text = data.segments
           .filter(seg => {
             const noSpeech = Number(seg.no_speech_prob) || 0;
             const logprob = Number(seg.avg_logprob);
             const compression = Number(seg.compression_ratio) || 0;
-            if (noSpeech > 0.65) return false;
-            if (!Number.isNaN(logprob) && logprob < -0.90) return false;
-            if (noSpeech > 0.45 && (Number.isNaN(logprob) || logprob < -0.65)) return false;
+            if (noSpeech > 0.78) return false;
+            if (!Number.isNaN(logprob) && logprob < -1.35) return false;
+            if (noSpeech > 0.58 && (Number.isNaN(logprob) || logprob < -0.95)) return false;
             if (compression > 2.4) return false;
             return true;
           })
