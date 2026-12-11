@@ -1169,6 +1169,49 @@ router.delete('/meetings/:id/materials/:materialId', async (req, res) => {
   }
 });
 
+// Generador profesional de reportes, manuales ISO 82079, informes IEEE/APA y presentaciones
+router.post('/documents/generate', async (req, res) => {
+  try {
+    const {
+      docType = 'executive_report',
+      formatStyle = 'auto',
+      meetingIds = [],
+      customTitle = '',
+      instructions = '',
+      audience = '',
+      includeWebVerification = true
+    } = req.body || {};
+
+    let selectedMeetings = [];
+    if (Array.isArray(meetingIds) && meetingIds.length > 0) {
+      const allMeetings = await storageService.getAllMeetings();
+      selectedMeetings = allMeetings.filter(m => meetingIds.includes(m.id));
+    }
+
+    if (selectedMeetings.length === 0 && !String(instructions || '').trim() && !String(customTitle || '').trim()) {
+      return res.status(400).json({
+        error: 'Selecciona al menos una reunión fuente o escribe instrucciones para generar el documento.'
+      });
+    }
+
+    const document = await aiService.generateStructuredDocument({
+      docType,
+      formatStyle,
+      customTitle,
+      instructions,
+      audience,
+      meetings: selectedMeetings,
+      includeWebVerification: includeWebVerification !== false,
+      timeBudgetMs: 46000
+    });
+
+    res.json({ success: true, document });
+  } catch (err) {
+    console.error('[Document Generate Error]:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // ==========================================
 // FINANZAS & CUENTAS (MÓDULO CENTRO DE MANDO)
 // ==========================================

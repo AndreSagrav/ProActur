@@ -8,6 +8,7 @@ import {
 import AudioRecorder from './components/AudioRecorder';
 import MeetingDetails from './components/MeetingDetails';
 import SecondBrainModal from './components/SecondBrainModal';
+import DocumentGeneratorModal from './components/DocumentGeneratorModal';
 import ChatView from './components/ChatView';
 import SettingsModal from './components/SettingsModal';
 import ThemeSelectorModal from './components/ThemeSelectorModal';
@@ -58,6 +59,7 @@ export default function App() {
   const [healthData, setHealthData] = useState(null);
   const [keepAliveData, setKeepAliveData] = useState(null);
   const [isSecondBrainOpen, setIsSecondBrainOpen] = useState(false);
+  const [docGeneratorModal, setDocGeneratorModal] = useState({ isOpen: false, initialMeetingIds: [] });
   const [isConversationalAssistantOpen, setIsConversationalAssistantOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isThemeOpen, setIsThemeOpen] = useState(false);
@@ -770,6 +772,7 @@ const handleNewNote = (linkedMeeting = null) => {
                   onDeleteMeeting={handleDeleteMeeting}
                   onScheduleFollowUp={handleScheduleFollowUp}
                   onCreateNote={handleCreateNoteFromMeeting}
+                  onOpenDocGenerator={(m) => setDocGeneratorModal({ isOpen: true, initialMeetingIds: m?.id ? [m.id] : [] })}
                 />
               )}
             </section>
@@ -821,14 +824,24 @@ const handleNewNote = (linkedMeeting = null) => {
               <div className="flex items-center gap-2">
                 <h3 className="text-sm font-bold text-slate-200">Archivo de Notas</h3>
               </div>
-              <button
-                type="button"
-                onClick={() => setShowNotebookOverlay(true)}
-                className="flex items-center gap-2 px-4 py-2 rounded-xl bg-gradient-to-r from-amber-500 to-indigo-600 text-white text-xs font-bold shadow-md hover:shadow-lg transition-all active:scale-95"
-              >
-                <BookOpen className="w-4 h-4" />
-                <span>Abrir Cuaderno</span>
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setDocGeneratorModal({ isOpen: true, initialMeetingIds: selectedMeetingId ? [selectedMeetingId] : [] })}
+                  className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-indigo-600/25 hover:bg-indigo-600/40 text-indigo-200 border border-indigo-500/35 text-xs font-bold shadow-sm transition-all active:scale-95"
+                >
+                  <FileText className="w-4 h-4 text-indigo-300" />
+                  <span>Reporte / Manual IA</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowNotebookOverlay(true)}
+                  className="flex items-center gap-2 px-4 py-2 rounded-xl bg-gradient-to-r from-amber-500 to-indigo-600 text-white text-xs font-bold shadow-md hover:shadow-lg transition-all active:scale-95"
+                >
+                  <BookOpen className="w-4 h-4" />
+                  <span>Abrir Cuaderno</span>
+                </button>
+              </div>
             </div>
 
             <div className="w-full">
@@ -942,6 +955,13 @@ const handleNewNote = (linkedMeeting = null) => {
         isOpen={isSecondBrainOpen}
         onClose={() => setIsSecondBrainOpen(false)}
         totalMeetings={meetings.length}
+      />
+
+      <DocumentGeneratorModal
+        isOpen={docGeneratorModal.isOpen}
+        onClose={() => setDocGeneratorModal({ isOpen: false, initialMeetingIds: [] })}
+        meetings={meetings}
+        initialMeetingIds={docGeneratorModal.initialMeetingIds}
       />
 
       {/* Asistente Ejecutivo Conversacional Humano (Gemini Live) */}

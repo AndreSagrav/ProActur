@@ -9,6 +9,19 @@ import MarkdownText from './MarkdownText';
 
 const API = import.meta.env.VITE_API_URL || '';
 
+async function parseJsonSafe(res) {
+  const text = await res.text();
+  if (!text) return {};
+  try {
+    return JSON.parse(text);
+  } catch (_) {
+    if (res.status === 504 || /FUNCTION_INVOCATION_TIMEOUT|timeout/i.test(text)) {
+      throw new Error('El servidor agotó el tiempo límite (60s) procesando este archivo/video. Intenta de nuevo.');
+    }
+    throw new Error(`Respuesta inválida del servidor (HTTP ${res.status}): ${text.slice(0, 140)}`);
+  }
+}
+
 function normalizeDisplayTokens(text) {
   const stopWords = new Set([
     'de', 'la', 'el', 'los', 'las', 'en', 'para', 'por', 'con', 'una', 'uno',
@@ -100,7 +113,7 @@ function detectSessionCategory(meeting = {}) {
   return SESSION_CATEGORIES[4];
 }
 
-export default function MeetingDetails({ meeting, onUpdateMeeting, onReplaceMeeting, onDeleteMeeting, onScheduleFollowUp, onCreateNote }) {
+export default function MeetingDetails({ meeting, onUpdateMeeting, onReplaceMeeting, onDeleteMeeting, onScheduleFollowUp, onCreateNote, onOpenDocGenerator }) {
   const sessionCategory = detectSessionCategory(meeting);
   const supportMaterials = Array.isArray(meeting.supportMaterials) ? meeting.supportMaterials : [];
   const [syncingNotion, setSyncingNotion] = useState(false);
@@ -175,7 +188,7 @@ export default function MeetingDetails({ meeting, onUpdateMeeting, onReplaceMeet
         })
       });
 
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.error || 'Error consultando a la IA');
 
       setMeetingChatMessages(prev => [
@@ -208,7 +221,7 @@ export default function MeetingDetails({ meeting, onUpdateMeeting, onReplaceMeet
         method: 'POST',
         headers: { 'Content-Type': 'application/json' }
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       if (data.meeting) {
         onReplaceMeeting?.(data.meeting);
@@ -250,7 +263,7 @@ export default function MeetingDetails({ meeting, onUpdateMeeting, onReplaceMeet
           method: 'POST',
           body: formData
         });
-        const data = await res.json();
+        const data = await parseJsonSafe(res);
         if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
         if (data.meeting) onReplaceMeeting?.(data.meeting);
         if (data.material?.id) setExpandedMaterialId(data.material.id);
@@ -275,7 +288,7 @@ export default function MeetingDetails({ meeting, onUpdateMeeting, onReplaceMeet
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url: cleanUrl })
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       setMaterialUrlInput('');
       if (data.meeting) onReplaceMeeting?.(data.meeting);
@@ -294,7 +307,7 @@ export default function MeetingDetails({ meeting, onUpdateMeeting, onReplaceMeet
       const res = await fetch(`${API}/api/meetings/${meeting.id}/materials/${materialId}`, {
         method: 'DELETE'
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       if (data.meeting) onReplaceMeeting?.(data.meeting);
     } catch (err) {
@@ -521,6 +534,19 @@ export default function MeetingDetails({ meeting, onUpdateMeeting, onReplaceMeet
             <span>📎</span>
             <span>Material / PDF / YouTube{supportMaterials.length > 0 ? ` (${supportMaterials.length})` : ''}</span>
           </button>
+
+          {/* Generador de Reportes, Manuales ISO 82079, IEEE/APA y Presentaciones */}
+          {onOpenDocGenerator && (
+            <button
+              type="button"
+              onClick={() => onOpenDocGenerator(meeting)}
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-200 border border-indigo-500/35 transition-all shadow-sm active:scale-95"
+              title="Generar Reporte, Manual Técnico (ISO 82079), Informe IEEE/APA o Presentación"
+            >
+              <FileText className="w-3.5 h-3.5 text-indigo-300" />
+              <span>Reporte / Manual</span>
+            </button>
+          )}
 
           {/* Delete */}
           {onDeleteMeeting && (

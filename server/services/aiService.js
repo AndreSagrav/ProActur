@@ -1,3 +1,4 @@
+const zlib = require('zlib');
 const config = require('../config');
 const modelRegistryService = require('./modelRegistryService');
 
@@ -1746,29 +1747,48 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown):
     return str;
   }
 
-  async _callGeminiMultimodalJson(parts = [], timeoutMs = 38000) {
+  async _callGeminiMultimodalJson(parts = [], timeoutMs = 38000, options = {}) {
+    const {
+      maxModels = 5,
+      perModelTimeoutMs = 26000,
+      strictMaxModels = false
+    } = options || {};
     const key = config.GEMINI_API_KEY;
     if (!key) throw new Error('GEMINI_API_KEY no configurada para análisis visual.');
 
     let rankedGemini = await modelRegistryService.getModelsForRole('deep_analysis', {
       onlyProviders: ['gemini'],
-      maxCount: 5
+      maxCount: maxModels
     }).catch(() => []);
-    if (!rankedGemini || rankedGemini.length === 0) {
-      rankedGemini = this.getGeminiModels().map(m => ({ provider: 'gemini', model: m, name: m }));
+
+    const fallbackList = [
+      ...this.getGeminiModels(),
+      'gemini-2.5-flash',
+      'gemini-2.5-flash-lite',
+      'gemini-2.0-flash'
+    ];
+    const seen = new Set((rankedGemini || []).map(m => m.model));
+    const pool = [...(rankedGemini || [])];
+    for (const fm of fallbackList) {
+      if (!seen.has(fm)) {
+        seen.add(fm);
+        pool.push({ provider: 'gemini', model: fm, name: fm });
+      }
     }
+    const targetCap = strictMaxModels ? maxModels : Math.max(maxModels, 8);
+    const candidates = pool.slice(0, targetCap);
 
     const startedAt = Date.now();
     let lastError = null;
 
-    for (const entry of rankedGemini) {
+    for (const entry of candidates) {
       const rem = timeoutMs - (Date.now() - startedAt);
-      if (rem < 5000) break;
+      if (rem < 4000) break;
 
       const modelName = entry.model;
       const callStart = Date.now();
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), Math.min(28000, rem));
+      const timer = setTimeout(() => controller.abort(), Math.min(perModelTimeoutMs, rem));
 
       try {
         const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`;
@@ -1815,7 +1835,245 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown):
       }
     }
 
-    throw lastError || new Error('No se pudo analizar visualmente el material con Gemini.');
+    throw lastError || new Error('Google Gemini está saturado temporalmente (503).');
+  }
+
+  _extractPdfTextFallback(buffer) {
+    if (!Buffer.isBuffer(buffer) || buffer.length === 0) return '';
+    try {
+      const rawLatin = buffer.toString('latin1');
+      const streamRegex = /stream\r?\n([\s\S]*?)\r?\nendstream/g;
+      const decodedChunks = [];
+      let match;
+      let count = 0;
+
+      const extractStringsFromPdfOps = (opsText) => {
+        const out = [];
+        const btMatches = opsText.match(/BT[\s\S]*?ET/g) || [opsText];
+        for (const block of btMatches) {
+          const strRegex = /\(((?:\\.|[^\\()])+)\)/g;
+          let sm;
+          while ((sm = strRegex.exec(block)) !== null) {
+            const unescaped = sm[1]
+              .replace(/\\n/g, '\n')
+              .replace(/\\r/g, ' ')
+              .replace(/\\t/g, ' ')
+              .replace(/\\\(/g, '(')
+              .replace(/\\\)/g, ')')
+              .replace(/\\\\/g, '\\');
+            const printable = unescaped.replace(/[^\x20-\x7E\u00C0-\u024F\n]/g, ' ').trim();
+            if (printable && /[a-zA-Z0-9]{2,}/.test(printable)) {
+              out.push(printable);
+            }
+          }
+        }
+        return out.join(' ');
+      };
+
+      while ((match = streamRegex.exec(rawLatin)) !== null && count < 1500) {
+        count++;
+        const rawStream = match[1];
+        if (!rawStream || rawStream.length > 2 * 1024 * 1024) continue;
+        const streamBuf = Buffer.from(rawStream, 'latin1');
+        let textLayer = '';
+
+        if (/\bBT\b[\s\S]*?\b(?:Tj|TJ)\b/.test(rawStream)) {
+          textLayer = extractStringsFromPdfOps(rawStream);
+        } else {
+          let inflated = null;
+          try {
+            inflated = zlib.inflateSync(streamBuf);
+          } catch (_) {
+            try { inflated = zlib.inflateRawSync(streamBuf); } catch (__) {}
+          }
+          if (inflated) {
+            const infStr = inflated.toString('latin1');
+            if (/\b(?:BT|Tj|TJ)\b/.test(infStr)) {
+              textLayer = extractStringsFromPdfOps(infStr);
+            }
+          }
+        }
+
+        if (textLayer && textLayer.length >= 4) {
+          decodedChunks.push(textLayer);
+          if (decodedChunks.join(' ').length > 36000) break;
+        }
+      }
+
+      return decodedChunks.join('\n').replace(/\s+/g, ' ').trim().slice(0, 35000);
+    } catch (_) {
+      return '';
+    }
+  }
+
+  async _callOpenAICompatVisionJson({ provider, endpoint, apiKey, model, prompt, mimeType, base64Data, timeoutMs = 18000 }) {
+    if (!apiKey) return null;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const callStart = Date.now();
+
+    try {
+      const headers = {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${apiKey}`
+      };
+      if (provider === 'openrouter') {
+        headers['HTTP-Referer'] = 'https://pro-actur.vercel.app';
+        headers['X-Title'] = 'ProActur AI';
+      }
+
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          model,
+          messages: [
+            {
+              role: 'user',
+              content: [
+                { type: 'text', text: prompt },
+                { type: 'image_url', image_url: { url: `data:${mimeType};base64,${base64Data}` } }
+              ]
+            }
+          ],
+          temperature: 0.15
+        }),
+        signal: controller.signal
+      });
+      clearTimeout(timer);
+
+      if (!res.ok) {
+        const errText = await res.text();
+        modelRegistryService.recordFailure(provider, model, `${provider} API error (${res.status}): ${errText.slice(0, 150)}`);
+        return null;
+      }
+
+      const data = await res.json();
+      const rawText = data.choices?.[0]?.message?.content || '';
+      const parsed = this._extractRawJsonObject(rawText);
+      if (parsed) {
+        modelRegistryService.recordSuccess(provider, model, Date.now() - callStart);
+        return { parsed, model, provider };
+      }
+      return null;
+    } catch (err) {
+      clearTimeout(timer);
+      modelRegistryService.recordFailure(provider, model, err.message);
+      return null;
+    }
+  }
+
+  async _fetchYoutubeMetadataAndCaptions(videoId, canonicalYtUrl) {
+    let title = '';
+    let author = '';
+    let lengthSeconds = 0;
+    let description = '';
+    let captionText = '';
+    let captionTracks = [];
+
+    const fetchWithAbort = (url, opts = {}, ms = 4500) => {
+      const c = new AbortController();
+      const t = setTimeout(() => c.abort(), ms);
+      return fetch(url, { ...opts, signal: c.signal }).finally(() => clearTimeout(t));
+    };
+
+    const innerTubePromise = fetchWithAbort(
+      'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          videoId,
+          context: {
+            client: {
+              clientName: 'ANDROID',
+              clientVersion: '20.10.38',
+              hl: 'es',
+              gl: 'CR'
+            }
+          }
+        })
+      },
+      4500
+    ).then(r => (r.ok ? r.json() : null)).catch(() => null);
+
+    const oembedPromise = fetchWithAbort(
+      `https://www.youtube.com/oembed?url=${encodeURIComponent(canonicalYtUrl)}&format=json`,
+      {},
+      3500
+    ).then(r => (r.ok ? r.json() : null)).catch(() => null);
+
+    const [itRes, oeRes] = await Promise.allSettled([innerTubePromise, oembedPromise]);
+    const it = itRes.status === 'fulfilled' ? itRes.value : null;
+    const oe = oeRes.status === 'fulfilled' ? oeRes.value : null;
+
+    if (it?.videoDetails) {
+      if (it.videoDetails.title) title = String(it.videoDetails.title).trim();
+      if (it.videoDetails.author) author = String(it.videoDetails.author).trim();
+      if (it.videoDetails.lengthSeconds) lengthSeconds = Number(it.videoDetails.lengthSeconds) || 0;
+      if (it.videoDetails.shortDescription) description = String(it.videoDetails.shortDescription).trim();
+    }
+    if (Array.isArray(it?.captions?.playerCaptionsTracklistRenderer?.captionTracks)) {
+      captionTracks = it.captions.playerCaptionsTracklistRenderer.captionTracks;
+    }
+
+    if (!title && oe?.title) title = String(oe.title).trim();
+    if (!author && oe?.author_name) author = String(oe.author_name).trim();
+
+    if (captionTracks.length === 0) {
+      try {
+        const htmlRes = await fetchWithAbort(
+          canonicalYtUrl,
+          { headers: { 'User-Agent': 'Mozilla/5.0 (compatible; ProActurAI/1.0)', 'Accept-Language': 'es,en;q=0.9' } },
+          4000
+        );
+        if (htmlRes.ok) {
+          const html = await htmlRes.text();
+          if (!title) {
+            const tm = html.match(/<title>([^<]+)<\/title>/i);
+            if (tm) title = tm[1].replace(/\s*-\s*YouTube\s*$/i, '').trim();
+          }
+          if (!description) {
+            const dm = html.match(/"shortDescription":"((?:\\.|[^"\\])*)"/);
+            if (dm) {
+              try { description = JSON.parse(`"${dm[1]}"`); } catch (_) { description = dm[1]; }
+            }
+          }
+          const cm = html.match(/"captionTracks":(\[[\s\S]*?\])/);
+          if (cm) {
+            try { captionTracks = JSON.parse(cm[1]); } catch (_) {}
+          }
+        }
+      } catch (_) {}
+    }
+
+    if (Array.isArray(captionTracks) && captionTracks.length > 0) {
+      const preferred =
+        captionTracks.find(t => /^es/i.test(t.languageCode || '')) ||
+        captionTracks.find(t => /^en/i.test(t.languageCode || '')) ||
+        captionTracks[0];
+      if (preferred?.baseUrl) {
+        try {
+          const capUrl = String(preferred.baseUrl).replace(/\\u0026/g, '&');
+          const capRes = await fetchWithAbort(capUrl, {}, 4500);
+          if (capRes.ok) {
+            const xml = await capRes.text();
+            captionText = xml
+              .replace(/<[^>]+>/g, ' ')
+              .replace(/&amp;/g, '&')
+              .replace(/&#39;/g, "'")
+              .replace(/&quot;/g, '"')
+              .replace(/&lt;/g, '<')
+              .replace(/&gt;/g, '>')
+              .replace(/\s+/g, ' ')
+              .trim()
+              .slice(0, 40000);
+          }
+        } catch (_) {}
+      }
+    }
+
+    return { title, author, lengthSeconds, description, captionText };
   }
 
   /**
@@ -1862,16 +2120,87 @@ Devuelve ÚNICAMENTE JSON válido (sin markdown):
     let parsed = null;
     let rawFallbackText = '';
 
+    const totalStart = Date.now();
+    const TOTAL_BUDGET_MS = 48000;
+    const getRemMs = () => TOTAL_BUDGET_MS - (Date.now() - totalStart);
+
     const analyzeVisualBinary = async (buf, safeMime, label) => {
       const prompt = buildVisualPrompt(`${safeMime}, "${label}"`);
-      const res = await this._callGeminiMultimodalJson([
-        { text: prompt },
-        { inlineData: { mimeType: safeMime, data: buf.toString('base64') } }
-      ], 40000);
-      return res;
+      const geminiBudget = Math.min(30000, Math.max(12000, getRemMs() - 12000));
+      let geminiErr = null;
+
+      try {
+        const res = await this._callGeminiMultimodalJson([
+          { text: prompt },
+          { inlineData: { mimeType: safeMime, data: buf.toString('base64') } }
+        ], geminiBudget, { maxModels: 8, perModelTimeoutMs: 18000 });
+        if (res?.parsed) return { ...res, visualAnalyzed: true };
+      } catch (gErr) {
+        geminiErr = gErr;
+      }
+
+      // Respaldo cross-provider cuando todo Gemini sufre pico 503/429 o timeout
+      if (safeMime.startsWith('image/') && getRemMs() >= 7000) {
+        const base64Data = buf.toString('base64');
+        const visionFallbacks = [
+          config.GROQ_API_KEY ? {
+            provider: 'groq',
+            endpoint: 'https://api.groq.com/openai/v1/chat/completions',
+            apiKey: config.GROQ_API_KEY,
+            model: 'meta-llama/llama-4-scout-17b-16e-instruct'
+          } : null,
+          config.GROQ_API_KEY ? {
+            provider: 'groq',
+            endpoint: 'https://api.groq.com/openai/v1/chat/completions',
+            apiKey: config.GROQ_API_KEY,
+            model: 'meta-llama/llama-4-maverick-17b-128e-instruct'
+          } : null,
+          config.OPENROUTER_API_KEY ? {
+            provider: 'openrouter',
+            endpoint: 'https://openrouter.ai/api/v1/chat/completions',
+            apiKey: config.OPENROUTER_API_KEY,
+            model: 'openrouter/free'
+          } : null
+        ].filter(Boolean);
+
+        for (const vf of visionFallbacks) {
+          if (getRemMs() < 5000) break;
+          const vRes = await this._callOpenAICompatVisionJson({
+            ...vf,
+            prompt,
+            mimeType: safeMime,
+            base64Data,
+            timeoutMs: Math.min(14000, getRemMs() - 1000)
+          });
+          if (vRes?.parsed) return { ...vRes, visualAnalyzed: true };
+        }
+      }
+
+      if (safeMime === 'application/pdf') {
+        const extractedPdfText = this._extractPdfTextFallback(buf);
+        if (extractedPdfText.length >= 80 && getRemMs() >= 6000) {
+          const txtRes = await analyzeTextStructured(
+            extractedPdfText,
+            label,
+            false,
+            Math.max(8000, getRemMs() - 1500)
+          );
+          if (txtRes?.parsed || rawFallbackText) {
+            return {
+              parsed: txtRes?.parsed || null,
+              provider: null,
+              model: txtRes?.model || 'pdf-text-fallback',
+              visualAnalyzed: false
+            };
+          }
+        }
+        throw new Error('Google Gemini está saturado temporalmente (503) para analizar este PDF. Intenta nuevamente en 10-20 segundos.');
+      }
+
+      throw geminiErr || new Error('Los proveedores de visión están saturados temporalmente (503). Intenta nuevamente en unos segundos.');
     };
 
-    const analyzeTextStructured = async (textPayload, label, useSearch = false) => {
+    const analyzeTextStructured = async (textPayload, label, useSearch = false, timeBudgetMs = 24000) => {
       const clipped = String(textPayload || '').slice(0, 36000);
       rawFallbackText = clipped.slice(0, 14000);
       const prompt = `${buildVisualPrompt(`texto/enlace "${label}"`)}\n\nCONTENIDO EXTRAÍDO DE LA FUENTE:\n"""\n${clipped}\n"""`;
@@ -1879,7 +2208,13 @@ Devuelve ÚNICAMENTE JSON válido (sin markdown):
         prompt,
         '',
         prompt.slice(0, 24000),
-        { useGoogleSearch: useSearch, preferWebSearch: false, webSearchQuery: label, returnMeta: true, timeBudgetMs: 28000 }
+        {
+          useGoogleSearch: useSearch,
+          preferWebSearch: false,
+          webSearchQuery: label,
+          returnMeta: true,
+          timeBudgetMs: Math.max(8000, timeBudgetMs)
+        }
       );
       return {
         parsed: this._extractRawJsonObject(qRes?.answer || ''),
@@ -1905,8 +2240,8 @@ Devuelve ÚNICAMENTE JSON válido (sin markdown):
         finalMime = mimeType || (isImage ? 'image/png' : 'application/pdf');
         const visRes = await analyzeVisualBinary(fileBuffer, finalMime, finalTitle);
         parsed = visRes?.parsed || null;
-        analyzedBy = visRes?.model ? `gemini:${visRes.model}` : null;
-        visualAnalyzed = Boolean(parsed);
+        analyzedBy = visRes?.provider ? `${visRes.provider}:${visRes.model}` : (visRes?.model || null);
+        visualAnalyzed = visRes?.visualAnalyzed !== false && Boolean(parsed);
       }
     } else if (cleanUrl) {
       if (!this._isSafeExternalUrl(cleanUrl)) {
@@ -1917,36 +2252,39 @@ Devuelve ÚNICAMENTE JSON válido (sin markdown):
       if (ytId) {
         kind = 'youtube';
         const canonicalYtUrl = `https://www.youtube.com/watch?v=${ytId}`;
-        let ytAuthor = '';
 
-        try {
-          const c = new AbortController();
-          const t = setTimeout(() => c.abort(), 4500);
-          const oeRes = await fetch(
-            `https://www.youtube.com/oembed?url=${encodeURIComponent(canonicalYtUrl)}&format=json`,
-            { signal: c.signal }
-          ).finally(() => clearTimeout(t));
-          if (oeRes.ok) {
-            const oe = await oeRes.json();
-            if (oe?.title) finalTitle = oe.title;
-            if (oe?.author_name) ytAuthor = oe.author_name;
-          }
-        } catch (_) {}
+        // A. Extracción rápida paralela (InnerTube + oEmbed + Subtítulos) en máx ~6s
+        const ytMeta = await this._fetchYoutubeMetadataAndCaptions(ytId, canonicalYtUrl);
+        if (ytMeta.title) finalTitle = ytMeta.title;
 
+        // B. Visión nativa de Gemini sobre el video, reservando siempre >=15s para fallback si falla o supera presupuesto
         const ytPrompt = buildVisualPrompt(`Video de YouTube "${finalTitle}" (${canonicalYtUrl})`);
+        const visionBudget = Math.min(24000, Math.max(0, getRemMs() - 15000));
         let ytVisRes = null;
-        try {
-          ytVisRes = await this._callGeminiMultimodalJson([
-            { text: ytPrompt },
-            { fileData: { fileUri: canonicalYtUrl, mimeType: 'video/mp4' } }
-          ], 42000);
-        } catch (_) {
+
+        if (visionBudget >= 9000 && config.GEMINI_API_KEY) {
+          const videoPart = { fileData: { fileUri: canonicalYtUrl } };
+          if (ytMeta.lengthSeconds > 600) {
+            videoPart.videoMetadata = { fps: ytMeta.lengthSeconds > 1800 ? 0.1 : 0.2 };
+          }
           try {
-            ytVisRes = await this._callGeminiMultimodalJson([
-              { text: ytPrompt },
-              { fileData: { fileUri: canonicalYtUrl } }
-            ], 34000);
-          } catch (__) {}
+            ytVisRes = await this._callGeminiMultimodalJson(
+              [{ text: ytPrompt }, videoPart],
+              visionBudget,
+              { maxModels: 2, perModelTimeoutMs: Math.min(18000, visionBudget), strictMaxModels: true }
+            );
+          } catch (vErr) {
+            const msg = String(vErr?.message || '');
+            if (videoPart.videoMetadata && msg.includes('400') && getRemMs() >= 22000) {
+              try {
+                ytVisRes = await this._callGeminiMultimodalJson(
+                  [{ text: ytPrompt }, { fileData: { fileUri: canonicalYtUrl } }],
+                  Math.min(14000, getRemMs() - 14000),
+                  { maxModels: 1, perModelTimeoutMs: 12000, strictMaxModels: true }
+                );
+              } catch (_) {}
+            }
+          }
         }
 
         if (ytVisRes?.parsed) {
@@ -1954,61 +2292,31 @@ Devuelve ÚNICAMENTE JSON válido (sin markdown):
           analyzedBy = `gemini:${ytVisRes.model}`;
           visualAnalyzed = true;
         } else {
-          // Respaldo con subtítulos públicos / HTML si el video restringe fileUri
-          let captionText = '';
-          let metaDesc = '';
-          try {
-            const c = new AbortController();
-            const t = setTimeout(() => c.abort(), 8000);
-            const htmlRes = await fetch(canonicalYtUrl, {
-              headers: { 'User-Agent': 'Mozilla/5.0 (compatible; ProActurAI/1.0)', 'Accept-Language': 'es,en;q=0.9' },
-              signal: c.signal
-            }).finally(() => clearTimeout(t));
-            if (htmlRes.ok) {
-              const html = await htmlRes.text();
-              const titleMatch = html.match(/<title>([^<]+)<\/title>/i);
-              if (titleMatch && finalTitle === cleanUrl) {
-                finalTitle = titleMatch[1].replace(/\s*-\s*YouTube\s*$/i, '').trim();
-              }
-              const descMatch = html.match(/"shortDescription":"((?:\\.|[^"\\])*)"/);
-              if (descMatch) {
-                try { metaDesc = JSON.parse(`"${descMatch[1]}"`); } catch (_) { metaDesc = descMatch[1]; }
-              }
-              const capMatch = html.match(/"captionTracks":\[(\{"baseUrl":"(?:\\.|[^"\\])+?".*?\})\]/);
-              if (capMatch) {
-                const urlMatch = capMatch[1].match(/"baseUrl":"([^"]+)"/);
-                if (urlMatch) {
-                  const capUrl = urlMatch[1].replace(/\\u0026/g, '&');
-                  const c2 = new AbortController();
-                  const t2 = setTimeout(() => c2.abort(), 6000);
-                  const capRes = await fetch(capUrl, { signal: c2.signal }).finally(() => clearTimeout(t2));
-                  if (capRes.ok) {
-                    const xml = await capRes.text();
-                    captionText = xml
-                      .replace(/<[^>]+>/g, ' ')
-                      .replace(/&amp;/g, '&')
-                      .replace(/&#39;/g, "'")
-                      .replace(/&quot;/g, '"')
-                      .replace(/\s+/g, ' ')
-                      .trim();
-                  }
-                }
-              }
-            }
-          } catch (_) {}
-
+          // C. Respaldo rápido garantizado antes de los 60s de Vercel con subtítulos, descripción y búsqueda
+          const durationMin = ytMeta.lengthSeconds > 0 ? Math.round(ytMeta.lengthSeconds / 60) : 0;
           const combinedYt = [
-            `Video: ${finalTitle}${ytAuthor ? ` (Canal: ${ytAuthor})` : ''}`,
-            metaDesc ? `Descripción:\n${metaDesc}` : '',
-            captionText ? `Subtítulos extraídos:\n${captionText}` : ''
+            `Video: ${finalTitle}${ytMeta.author ? ` (Canal: ${ytMeta.author})` : ''}${durationMin ? ` | Duración: ~${durationMin} min` : ''}`,
+            ytMeta.description ? `Descripción:\n${ytMeta.description}` : '',
+            ytMeta.captionText ? `Transcripción / Subtítulos:\n${ytMeta.captionText}` : ''
           ].filter(Boolean).join('\n\n');
 
-          if (combinedYt.length < 40) {
-            throw new Error('No se pudo analizar ni extraer contenido del video de YouTube (puede ser privado o restringido).');
+          if (combinedYt.length < 30) {
+            throw new Error('No se pudo acceder al video de YouTube (puede ser privado, restringido o demasiado largo para carga directa). Si tienes el PDF o subtítulos, súbelos aquí.');
           }
-          const txtRes = await analyzeTextStructured(combinedYt, finalTitle, true);
-          parsed = txtRes.parsed;
-          analyzedBy = txtRes.model;
+
+          rawFallbackText = combinedYt.slice(0, 14000);
+          if (getRemMs() >= 6500) {
+            try {
+              const txtRes = await analyzeTextStructured(
+                combinedYt,
+                finalTitle,
+                true,
+                Math.max(8000, getRemMs() - 1500)
+              );
+              parsed = txtRes.parsed;
+              analyzedBy = txtRes.model;
+            } catch (_) {}
+          }
           visualAnalyzed = false;
         }
       } else {
@@ -2049,8 +2357,8 @@ Devuelve ÚNICAMENTE JSON válido (sin markdown):
           } catch (_) {}
           const visRes = await analyzeVisualBinary(remoteBuf, finalMime, finalTitle);
           parsed = visRes?.parsed || null;
-          analyzedBy = visRes?.model ? `gemini:${visRes.model}` : null;
-          visualAnalyzed = Boolean(parsed);
+          analyzedBy = visRes?.provider ? `${visRes.provider}:${visRes.model}` : (visRes?.model || null);
+          visualAnalyzed = visRes?.visualAnalyzed !== false && Boolean(parsed);
         } else {
           kind = 'link';
           const htmlOrText = remoteBuf.toString('utf8');
@@ -3479,6 +3787,201 @@ Devuelve ÚNICAMENTE un objeto JSON válido (sin markdown) con esta estructura e
       mergedSessionCount: sorted.length,
       mergedFromIds: sorted.map(m => m.id),
       mergedSessionTitles: sorted.map(m => m.title)
+    };
+  }
+
+  // --- GENERADOR PROFESIONAL DE REPORTES, MANUALES TÉCNICOS, GUÍAS Y PRESENTACIONES ---
+  async generateStructuredDocument({
+    docType = 'executive_report',
+    formatStyle = 'auto',
+    customTitle = '',
+    instructions = '',
+    audience = '',
+    meetings = [],
+    includeWebVerification = true,
+    timeBudgetMs = 45000
+  } = {}) {
+    const DOC_TEMPLATES = {
+      executive_report: {
+        label: 'Reporte Ejecutivo',
+        defaultFormat: 'corporate',
+        structure: 'Estructura obligatoria: # Título, Resumen Ejecutivo (2-3 párrafos), Tabla de Hallazgos y Métricas Clave, Decisiones Vinculantes, Riesgos y Mitigaciones, Plan de Acción (tabla con columnas: Acción | Responsable | Prioridad | Plazo) y Próximos Pasos.'
+      },
+      technical_manual: {
+        label: 'Manual Técnico / SOP',
+        defaultFormat: 'iso82079',
+        structure: 'Estructura obligatoria: # Título del Manual, 1. Objetivo y Alcance, 2. Requisitos Previos / Equipos / Umbrales, 3. Arquitectura y Flujo Operativo, 4. Procedimiento Paso a Paso (numerado con comandos CLI exactos en bloques de código), 5. Tabla de Troubleshooting (Síntoma | Causa Probable | Validación y Solución), 6. Advertencias Críticas y 7. Checklist de Verificación Final.'
+      },
+      study_guide: {
+        label: 'Guía de Estudio y Certificación',
+        defaultFormat: 'apa7',
+        structure: 'Estructura obligatoria: # Título de la Guía, 1. Mapa de Temas Clave, 2. Desarrollo Técnico Consolidado (combinando grabaciones y material visual adjunto), 3. Tablas Comparativas y Umbrales Memorizables, 4. Errores Comunes y Trampas de Examen, 5. Glosario Técnico, 6. Banco de 10 Preguntas Tipo Examen con Respuestas Justificadas.'
+      },
+      diagnostic_report: {
+        label: 'Informe de Diagnóstico / Troubleshooting',
+        defaultFormat: 'ieee',
+        structure: 'Estructura obligatoria: # Título del Diagnóstico, 1. Resumen del Incidente/Escenario, 2. Evidencia Observada (logs, trazas, métricas, potencia óptica), 3. Análisis de Causa Raíz, 4. Procedimiento de Validación y Aislamiento, 5. Tabla de Acciones Correctivas y Preventivas y 6. Conclusiones Técnicas.'
+      },
+      formal_minutes: {
+        label: 'Minuta Formal / Acta',
+        defaultFormat: 'corporate',
+        structure: 'Estructura obligatoria: # Acta / Minuta Formal, Datos Generales (fecha y sesiones), Orden del Día y Temas Tratados, Acuerdos y Resoluciones Numeradas, Matriz de Compromisos (tabla), Pendientes y Próxima Sesión.'
+      },
+      presentation_deck: {
+        label: 'Presentación / Slide Deck',
+        defaultFormat: 'presentation',
+        structure: 'Estructura obligatoria en formato Diapositivas: # Título de la Presentación, seguido de secciones numeradas "## Diapositiva 1: Portada y Objetivo", "## Diapositiva 2: ...", etc. (8 a 14 diapositivas). Cada diapositiva debe incluir máximo 5 puntos clave concisos, un campo "**Diagrama / Visual sugerido:** ..." y citas "> **Notas del orador:** ..." listas para exponer.'
+      },
+      custom: {
+        label: 'Documento Personalizado',
+        defaultFormat: 'corporate',
+        structure: 'Sigue rigurosamente el alcance, tono y estructura solicitados en las instrucciones personalizadas del usuario con formato Markdown profesional.'
+      }
+    };
+
+    const FORMAT_STANDARDS = {
+      ieee: {
+        label: 'Norma IEEE',
+        rules: 'Aplica rigor de formato IEEE para ingeniería/informes técnicos: inicia con "# Título Técnico", sublínea "**Resumen (Abstract):** ..." y "**Palabras clave (Index Terms):** ...", usa numeración romana en secciones principales ("## I. INTRODUCCIÓN", "## II. DESARROLLO TÉCNICO / ARQUITECTURA", "## III. ANÁLISIS Y PROCEDIMIENTOS", "## IV. RESULTADOS Y VERIFICACIÓN", "## V. CONCLUSIONES"), enumera tablas/figuras ("Tabla I", "Tabla II"), usa citas numéricas tipo [1], [2] y cierra con "## REFERENCIAS".'
+      },
+      apa7: {
+        label: 'Norma APA 7ª Ed.',
+        rules: 'Aplica estilo de formato APA 7ª Edición: incluye "# Título Principal", "**Resumen:** ..." y "**Palabras clave:** ...", organiza encabezados jerárquicos claros ("## ...", "### ..."), redacta en tono formal objetivo con citas fuente/año entre paréntesis como "(Capacitación ProActur, 2026)" y cierra con "## Referencias" ordenadas con rigor documental.'
+      },
+      iso82079: {
+        label: 'ISO/IEC/IEEE 82079-1 (Manuales / SOP)',
+        rules: 'Aplica la norma internacional ISO/IEC/IEEE 82079-1 para documentación técnica e instrucciones de uso: incluye propósito/alcance, audiencia objetivo, avisos de seguridad normalizados en citas ("> **ADVERTENCIA:** ..." o "> **PRECAUCIÓN:** ..." o "> **NOTA:** ..."), requisitos previos y herramientas, pasos de procedimiento inequívocos en verbo imperativo numerados secuencialmente, criterio de verificación post-paso y tabla de diagnóstico de fallas.'
+      },
+      presentation: {
+        label: 'Presentación (Slide Deck)',
+        rules: 'Formatea TODO el documento como un guión/deck visual de diapositivas ejecutivas: divide estrictamente cada lámina con "## Diapositiva X: Título Claro", mantén viñetas cortas y escaneables (máximo 5 bullets por lámina), incluye en cada una "**Gráfico / Diagrama sugerido:** ..." y "> **Notas del orador:** ..." con lo que debe explicarse oralmente.'
+      },
+      corporate: {
+        label: 'Ejecutivo Corporativo',
+        rules: 'Formatea como documento ejecutivo gerencial moderno de primer nivel: abre con síntesis de alto impacto y puntos clave arriba, utiliza tablas comparativas y matrices de acción claras, subtítulos escaneables y lenguaje directo orientando decisiones.'
+      }
+    };
+
+    const tplKey = DOC_TEMPLATES[docType] ? docType : 'executive_report';
+    const tpl = DOC_TEMPLATES[tplKey];
+    const resolvedFormatKey = (formatStyle && formatStyle !== 'auto' && FORMAT_STANDARDS[formatStyle])
+      ? formatStyle
+      : tpl.defaultFormat;
+    const fmt = FORMAT_STANDARDS[resolvedFormatKey] || FORMAT_STANDARDS.corporate;
+
+    const sorted = Array.isArray(meetings)
+      ? [...meetings].sort((a, b) => new Date(a?.createdAt || a?.date || 0) - new Date(b?.createdAt || b?.date || 0))
+      : [];
+
+    const cleanInstructions = String(instructions || '').trim();
+    const cleanCustomTitle = String(customTitle || '').trim();
+    const cleanAudience = String(audience || '').trim();
+
+    if (sorted.length === 0 && !cleanInstructions && !cleanCustomTitle) {
+      throw new Error('Selecciona al menos una reunión fuente o escribe instrucciones para generar el documento.');
+    }
+
+    const buildSourceBlock = (maxTranscriptTotal, maxMaterialsPerMeeting) => {
+      if (sorted.length === 0) return 'No se vincularon reuniones previas; redacta el documento según las instrucciones y verificación técnica.';
+      const perMeetingBudget = Math.max(1500, Math.floor(maxTranscriptTotal / sorted.length));
+      const queryHint = `${cleanCustomTitle} ${cleanInstructions} ${tpl.label} ${fmt.label}`.trim();
+
+      return sorted.map((m, idx) => {
+        const dInfo = this._formatMeetingDateCR(m.createdAt || m.date);
+        const cleanTx = this.collapseWhisperLoops(this.normalizeDomainTerminology((m.transcript || '').trim()));
+        const txExcerpt = cleanTx
+          ? (cleanTx.length > perMeetingBudget
+              ? this.buildSmartTranscriptContext(cleanTx, queryHint, perMeetingBudget)
+              : cleanTx)
+          : '';
+        const decisions = Array.isArray(m.keyDecisions) && m.keyDecisions.length > 0
+          ? m.keyDecisions.map(d => `  - ${d}`).join('\n')
+          : '';
+        const tasks = Array.isArray(m.actionItems) && m.actionItems.length > 0
+          ? m.actionItems.map(a => `  - ${a.task || a} [Resp: ${a.assignee || 'Por asignar'} | Plazo: ${a.deadline || 'Pendiente'} | Prioridad: ${a.priority || 'Media'}]`).join('\n')
+          : '';
+        const mats = this._formatSupportMaterialsContext(m.supportMaterials || [], maxMaterialsPerMeeting);
+
+        return [
+          `=== SESIÓN FUENTE #${idx + 1}: "${m.title || 'Sesión'}" ===`,
+          `Fecha: ${dInfo.formatted}${m.sessionType ? ` | Categoría: ${m.sessionType}` : ''}`,
+          m.summary ? `Resumen ejecutivo: ${m.summary}` : '',
+          Array.isArray(m.keyTopics) && m.keyTopics.length > 0 ? `Temas clave: ${m.keyTopics.join(', ')}` : '',
+          decisions ? `Decisiones:\n${decisions}` : '',
+          tasks ? `Tareas:\n${tasks}` : '',
+          txExcerpt ? `Transcripción (${cleanTx.length} chars):\n"""\n${txExcerpt}\n"""` : '',
+          mats ? `Material visual adjunto:\n${mats}` : ''
+        ].filter(Boolean).join('\n');
+      }).join('\n\n');
+    };
+
+    const buildDocPrompt = (maxTxTotal, maxMats) => `Eres el Redactor Técnico y Consultor Ejecutivo Senior de ProActur AI.
+Tu misión es generar un documento formal, completo, impecable y listo para entregar o imprimir en español.
+
+CONFIGURACIÓN DEL DOCUMENTO:
+- Tipo de documento: ${tpl.label}
+- Norma / Estilo de formato solicitado: ${fmt.label}
+${cleanCustomTitle ? `- Título solicitado: ${cleanCustomTitle}` : ''}
+${cleanAudience ? `- Audiencia / Destinatario: ${cleanAudience}` : ''}
+${cleanInstructions ? `- Instrucciones específicas de César:\n${cleanInstructions}` : ''}
+
+ESTRUCTURA DEL TIPO DE DOCUMENTO:
+${tpl.structure}
+
+REGLAS DEL ESTILO DE FORMATO (${fmt.label}):
+${fmt.rules}
+
+FUENTES REALES DEL PROYECTO (${sorted.length} sesiones seleccionadas):
+${buildSourceBlock(maxTxTotal, maxMats)}
+
+REGLAS CRÍTICAS DE EXCELENCIA:
+1. FIDELIDAD TOTAL: Basa hechos, comandos, configuraciones, cifras y acuerdos en las sesiones y materiales visuales adjuntos ("Material de apoyo"). Nunca inventes decisiones ni logs falsos.
+2. CERO PREMISAS TÉCNICAS MEZCLADAS: Respeta siempre la arquitectura real de protocolos (por ejemplo, nunca mezcles SIP VoIP con IPTV multicast IGMP/IGMPv2).
+3. AUDIO ASR ANTIGUO: Decodifica con rigor técnico transparente errores fonéticos de grabaciones viejas ("118 ringings" -> "180 Ringing", "RTD-PP" -> "RTCP", "IGF link" -> "IGMP Leave", "PicoLT" -> "OLT") e integra el material visual (PDFs, diapositivas, videos de YouTube) citando "[Material de apoyo: Título]".
+4. FORMATO MARKDOWN IMPECABLE: Usa encabezados #, ##, ###, tablas Markdown bien alineadas SIN líneas en blanco entre filas, bloques de código cercados para comandos CLI, citas > y viñetas limpias.
+5. ENTREGA DIRECTA: Devuelve ÚNICAMENTE el cuerpo completo del documento en Markdown, empezando por el encabezado # de título (sin saludos, sin notas introductorias y sin envolver todo el documento en un bloque de código).`;
+
+    const fullPrompt = buildDocPrompt(200000, 15000);
+    const compactPrompt = buildDocPrompt(26000, 3000);
+    const fallbackMd = `# ${cleanCustomTitle || tpl.label}\n\nNo fue posible conectar con los modelos remotos para redactar el documento completo en este instante. Intenta nuevamente en unos segundos.`;
+    const searchQuery = `${cleanCustomTitle} ${cleanInstructions} ${sorted.map(m => m.title).join(' ')}`.trim().slice(0, 140);
+
+    const res = await this._runLongContextQuery(
+      fullPrompt,
+      fallbackMd,
+      compactPrompt,
+      {
+        useGoogleSearch: Boolean(includeWebVerification),
+        preferWebSearch: Boolean(includeWebVerification),
+        webSearchQuery: searchQuery,
+        returnMeta: true,
+        timeBudgetMs
+      }
+    );
+
+    let finalMarkdown = String(res?.answer || fallbackMd).trim();
+    if (finalMarkdown.startsWith('```') && finalMarkdown.endsWith('```')) {
+      finalMarkdown = finalMarkdown.replace(/^```(?:markdown|md)?\s*/i, '').replace(/\s*```$/i, '').trim();
+    }
+
+    const headingMatch = finalMarkdown.match(/^#\s+(.+)$/m);
+    const resolvedTitle = cleanCustomTitle
+      || (headingMatch ? headingMatch[1].trim().slice(0, 140) : '')
+      || `${tpl.label} (${fmt.label})`;
+
+    return {
+      title: resolvedTitle,
+      docType: tplKey,
+      docTypeLabel: tpl.label,
+      formatStyle: resolvedFormatKey,
+      formatStyleLabel: fmt.label,
+      markdown: finalMarkdown,
+      model: res?.model || null,
+      provider: res?.provider || null,
+      grounded: Boolean(res?.grounded),
+      sources: Array.isArray(res?.sources) ? res.sources : [],
+      sourceMeetings: sorted.map(m => ({ id: m.id, title: m.title || 'Sesión', createdAt: m.createdAt || null })),
+      generatedAt: new Date().toISOString()
     };
   }
 
