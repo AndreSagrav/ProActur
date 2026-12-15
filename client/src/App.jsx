@@ -319,135 +319,87 @@ const handleNewNote = (linkedMeeting = null) => {
     { key: 'meetings', label: 'Reuniones', icon: FileText },
     { key: 'finance', label: 'Finanzas', icon: Wallet },
     { key: 'chat', label: 'Chat con IA', icon: Brain },
-    { key: 'notebook', label: 'Cuaderno Ejecutivo', icon: BookOpen },
+    { key: 'notebook', label: 'Cuaderno', icon: BookOpen },
     { key: 'calendar', label: 'Agenda', icon: Calendar },
   ];
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-slate-950 via-slate-900 to-slate-950 text-white flex flex-col pb-40 md:pb-8">
-      {/* Header Responsivo */}
-      <header className="border-b border-slate-800/80 bg-slate-950/95 backdrop-blur-2xl sticky top-0 z-40 shadow-xl">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-3 space-y-3">
-          {/* Fila Superior: Logo, Titulo, Estado del Sistema y Ajustes */}
-          <div className="flex items-center justify-between gap-4">
-            {/* Logo y Titulo */}
-            <div className="flex items-center gap-3">
-              <div className="relative group shrink-0">
-                <div className="absolute -inset-1 bg-gradient-to-r from-indigo-500 to-purple-600 rounded-2xl blur-sm opacity-50 group-hover:opacity-100 transition duration-300" />
-                <img
-                  src="/favicon.svg"
-                  alt="ProActur Logo"
-                  className="relative w-12 h-12 sm:w-14 sm:h-14 rounded-2xl shadow-2xl shadow-indigo-500/40 shrink-0 object-cover border border-white/25 ring-2 ring-indigo-500/30 transition-transform duration-300 group-hover:scale-105"
-                />
-              </div>
-              <div>
-                <div className="flex items-center gap-2.5">
-                  <h1 className="text-lg sm:text-2xl font-black tracking-tight text-white leading-none bg-gradient-to-r from-white via-slate-100 to-indigo-200 bg-clip-text">
-                    ProActur
-                  </h1>
-                  <span className="text-[11px] sm:text-xs px-2.5 py-0.5 rounded-full bg-gradient-to-r from-indigo-500/25 to-purple-500/25 text-indigo-300 font-extrabold border border-indigo-500/40 shadow-sm">
-                    AI Proactivo
-                  </span>
-                </div>
-                <p className="text-xs text-slate-300 mt-1 hidden sm:block font-medium">
-                  Copiloto ejecutivo de reuniones, libretas canvas y segundo cerebro
-                </p>
-              </div>
-            </div>
-
-            {/* Acciones de Cabecera: Supabase, Temas Modal y Ajustes */}
-            <div className="flex items-center gap-2 sm:gap-3 shrink-0">
-              {/* Indicador Supabase Activo */}
-              {keepAliveData?.success && (
-                <div
-                  className="hidden md:flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20"
-                  title={`Supabase activo: Latencia ${keepAliveData.latencyMs}ms`}
-                >
-                  <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-                  <span>Base de Datos Activa</span>
-                </div>
-              )}
-
-              {/* Boton Accesibilidad */}
-              <button
-                onClick={() => setIsThemeOpen(true)}
-                className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold text-amber-300 bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 transition-all shadow-sm"
-                title="Configuración de Accesibilidad y Guía de Daltonismo"
-              >
-                <Palette className="w-4 h-4 text-amber-400" />
-                <span className="hidden sm:inline">Accesibilidad</span>
-              </button>
-
-              {/* Botón Asistente IA Conversacional (Gemini Live) */}
-              <button
-                onClick={() => setIsConversationalAssistantOpen(true)}
-                className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold text-cyan-300 bg-cyan-500/10 hover:bg-cyan-500/20 border border-cyan-500/30 transition-all shadow-sm active:scale-95 cursor-pointer"
-                title="Abrir Asistente Ejecutivo Conversacional (Voz y Diálogo)"
-              >
-                <Sparkles className="w-4 h-4 text-cyan-400 animate-pulse" />
-                <span className="hidden sm:inline">Asistente IA</span>
-              </button>
-
-              {/* Ajustes */}
-              <button
-                onClick={() => setIsSettingsOpen(true)}
-                className="p-2 rounded-xl text-slate-400 hover:text-slate-200 hover:bg-slate-800 transition-colors border border-slate-800 hover:border-slate-700"
-                title="Diagnóstico del Sistema"
-              >
-                <Settings className="w-4 h-4" />
-              </button>
-            </div>
+      {/* Header Ejecutivo Compacto (Una sola fila) */}
+      <header className="border-b border-slate-800/80 bg-slate-950/95 backdrop-blur-2xl sticky top-0 z-40 shadow-lg">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-2.5 flex items-center justify-between gap-3">
+          {/* Izquierda: Logo compacto + Título */}
+          <div className="flex items-center gap-2.5 shrink-0">
+            <img
+              src="/favicon.svg"
+              alt="ProActur Logo"
+              className="w-9 h-9 rounded-xl shadow-md shadow-indigo-500/25 object-cover border border-white/15 shrink-0"
+            />
+            <span className="text-base sm:text-lg font-extrabold tracking-tight text-white">
+              ProActur
+            </span>
           </div>
 
-          {/* Fila Inferior: Navegacion Principal Desktop + Selector de Temas Visible (Oculto en móvil y tablet) */}
-          <div className="hidden lg:flex flex-row items-center justify-between gap-3 pt-2 border-t border-slate-800/80">
-            {/* Pestañas de Navegacion con Espacio Vertical y Sin Compresion */}
-            <div className="flex items-center bg-slate-900 border border-slate-800 rounded-2xl p-1.5 shadow-inner gap-1 overflow-x-auto scrollbar-none">
-              {TABS.map(tab => {
-                const Icon = tab.icon;
-                const isActive = activeTab === tab.key;
-                return (
-                  <button
-                    key={tab.key}
-                    onClick={() => {
-                      setActiveTab(tab.key);
-                      if (tab.key === 'meetings') setShowMobileDetail(false);
-                    }}
-                    className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold whitespace-nowrap transition-all ${
-                      isActive
-                        ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-600/30'
-                        : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
-                    }`}
-                  >
-                    <Icon className="w-4 h-4 shrink-0" />
-                    <span>{tab.label}</span>
-                  </button>
-                );
-              })}
-            </div>
+          {/* Centro (Desktop): Navegación Principal en una sola fila */}
+          <nav className="hidden lg:flex items-center bg-slate-900/90 border border-slate-800 rounded-xl p-1 gap-0.5 overflow-x-auto scrollbar-none">
+            {TABS.map(tab => {
+              const Icon = tab.icon;
+              const isActive = activeTab === tab.key;
+              return (
+                <button
+                  key={tab.key}
+                  onClick={() => {
+                    setActiveTab(tab.key);
+                    if (tab.key === 'meetings') setShowMobileDetail(false);
+                  }}
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-all ${
+                    isActive
+                      ? 'bg-indigo-600 text-white shadow-sm shadow-indigo-600/30'
+                      : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5 shrink-0" />
+                  <span>{tab.label}</span>
+                </button>
+              );
+            })}
+          </nav>
 
-            {/* Selector de Temas Holgado con Etiquetas de Color y Escalador de Fuente */}
-            <div className="flex items-center justify-end gap-2 bg-slate-900 border border-slate-800 rounded-2xl px-3 py-1.5 shadow-inner">
-              <span className="text-xs text-slate-400 font-bold whitespace-nowrap">Temas:</span>
-              <div className="flex items-center gap-1.5">
-                {THEMES && Object.values(THEMES).map(t => (
-                  <button
-                    key={t.id}
-                    type="button"
-                    onClick={() => setTheme(t.id)}
-                    className={`w-7 h-7 rounded-lg flex items-center justify-center transition-all text-xs border ${
-                      theme === t.id
-                        ? 'ring-2 ring-indigo-500 border-white scale-110 shadow-lg font-bold'
-                        : 'border-slate-700/60 opacity-75 hover:opacity-100 hover:scale-105'
-                    }`}
-                    style={{ backgroundColor: t.previewColor }}
-                    title={`${t.name}: ${t.desc || t.label}`}
-                  >
-                    <span>{t.icon}</span>
-                  </button>
-                ))}
-              </div>
-            </div>
+          {/* Derecha: Estado DB discreto, Asistente IA, Temas y Ajustes */}
+          <div className="flex items-center gap-2 shrink-0">
+            {keepAliveData?.success && (
+              <span
+                className="hidden md:inline-flex items-center justify-center w-7 h-7 rounded-lg bg-emerald-500/10 border border-emerald-500/25"
+                title={`Base de Datos Activa (Latencia ${keepAliveData.latencyMs}ms)`}
+              >
+                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+              </span>
+            )}
+
+            <button
+              onClick={() => setIsConversationalAssistantOpen(true)}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold text-cyan-200 bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/30 transition-all active:scale-95 cursor-pointer"
+              title="Abrir Asistente Ejecutivo Conversacional"
+            >
+              <Sparkles className="w-3.5 h-3.5 text-cyan-400" />
+              <span className="hidden sm:inline">Asistente IA</span>
+            </button>
+
+            <button
+              onClick={() => setIsThemeOpen(true)}
+              className="p-2 rounded-xl text-slate-300 hover:text-amber-300 hover:bg-slate-800 border border-slate-800 hover:border-slate-700 transition-colors"
+              title="Temas y Accesibilidad"
+            >
+              <Palette className="w-4 h-4" />
+            </button>
+
+            <button
+              onClick={() => setIsSettingsOpen(true)}
+              className="p-2 rounded-xl text-slate-400 hover:text-slate-200 hover:bg-slate-800 border border-slate-800 hover:border-slate-700 transition-colors"
+              title="Diagnóstico del Sistema"
+            >
+              <Settings className="w-4 h-4" />
+            </button>
           </div>
         </div>
       </header>
@@ -542,9 +494,9 @@ const handleNewNote = (linkedMeeting = null) => {
         {/* PESTAÑA: REUNIONES                                                  */}
         {/* =================================================================== */}
         <div className={activeTab === 'meetings' ? 'block' : 'hidden'}>
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 sm:gap-6">
-            {/* Columna Izquierda / Cockpit Completo cuando está grabando en vivo */}
-            <aside className={`${recordingState.isRecording ? 'lg:col-span-12' : 'lg:col-span-5'} flex flex-col gap-4 ${showMobileDetail && !recordingState.isRecording ? 'hidden lg:flex' : 'flex'}`}>
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+            {/* Columna Izquierda (4/12) / Cockpit Completo cuando está grabando en vivo */}
+            <aside className={`${recordingState.isRecording ? 'lg:col-span-12' : 'lg:col-span-4'} flex flex-col gap-4 ${showMobileDetail && !recordingState.isRecording ? 'hidden lg:flex' : 'flex'}`}>
               {/* Grabador de Audio único y centralizado */}
               <div>
                 <AudioRecorder
@@ -652,7 +604,10 @@ const handleNewNote = (linkedMeeting = null) => {
                   filteredMeetings.map((m) => {
                     const isSelected = m.id === selectedMeetingId;
                     const tasksCount = m.actionItems?.length || 0;
+                    const matsCount = Array.isArray(m.supportMaterials) ? m.supportMaterials.length : 0;
                     const isChecked = selectedMergeIds.includes(m.id);
+                    const isMerged = Boolean(m.isMergedSeries || m.source === 'merged-series');
+                    const typeBadge = isMerged ? null : getCompactSessionBadge(m);
 
                     return (
                       <div
@@ -669,18 +624,18 @@ const handleNewNote = (linkedMeeting = null) => {
                             setShowMobileDetail(true);
                           }
                         }}
-                        className={`p-3.5 sm:p-4 rounded-xl border transition-all cursor-pointer text-left relative overflow-hidden group ${
+                        className={`p-3 rounded-xl border transition-all cursor-pointer text-left relative overflow-hidden group ${
                           isChecked
-                            ? 'bg-amber-950/25 border-amber-500/60 shadow-md shadow-amber-500/10'
+                            ? 'bg-amber-950/25 border-amber-500/60 shadow-sm'
                             : isSelected
-                            ? 'bg-slate-800/90 border-indigo-500/60 shadow-lg shadow-indigo-500/10'
+                            ? 'bg-slate-800/90 border-indigo-500/60 shadow-md shadow-indigo-500/10'
                             : 'bg-slate-900/70 hover:bg-slate-800/60 border-slate-800'
                         }`}
                       >
                         {isSelected && !isMergeMode && <div className="absolute left-0 top-0 bottom-0 w-1 bg-indigo-500" />}
                         {isChecked && <div className="absolute left-0 top-0 bottom-0 w-1 bg-amber-500" />}
 
-                        <div className="flex items-start gap-3">
+                        <div className="flex items-start gap-2.5">
                           {isMergeMode && (
                             <div className="pt-0.5 shrink-0" onClick={(e) => e.stopPropagation()}>
                               <input
@@ -705,39 +660,31 @@ const handleNewNote = (linkedMeeting = null) => {
                                 {new Date(m.createdAt || Date.now()).toLocaleDateString('es-ES', { month: 'short', day: 'numeric' })}
                               </span>
 
-                              <div className="flex items-center gap-1 flex-wrap justify-end">
-                                {(() => {
-                                  const typeBadge = getCompactSessionBadge(m);
-                                  return typeBadge ? (
-                                    <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-cyan-500/15 text-cyan-200 text-[10px] font-bold">
-                                      {typeBadge}
-                                    </span>
-                                  ) : null;
-                                })()}
-
-                                {Array.isArray(m.supportMaterials) && m.supportMaterials.length > 0 && (
-                                  <span className="inline-flex items-center px-1.5 py-0.5 rounded-md bg-slate-800 text-amber-300 text-[10px] font-bold border border-amber-500/25">
-                                    📎 {m.supportMaterials.length}
-                                  </span>
-                                )}
-
-                                {(m.isMergedSeries || m.source === 'merged-series') && (
-                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/20 text-amber-300 text-[10px] font-bold">
-                                    <GitMerge className="w-3 h-3" />
-                                    Maestra
-                                  </span>
-                                )}
-                              </div>
+                              {isMerged ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-300 text-[10px] font-semibold">
+                                  <GitMerge className="w-3 h-3" />
+                                  Maestra
+                                </span>
+                              ) : typeBadge ? (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-cyan-500/15 text-cyan-200 text-[10px] font-semibold">
+                                  {typeBadge}
+                                </span>
+                              ) : null}
                             </div>
 
                             <h4 className="text-sm font-semibold text-slate-100 group-hover:text-indigo-300 transition-colors line-clamp-1">
                               {m.title || 'Reunión sin título'}
                             </h4>
-                            <p className="text-xs text-slate-400 line-clamp-2 mt-1">{m.summary}</p>
-                            <div className="flex items-center justify-between mt-3 text-[11px] text-slate-500 border-t border-slate-800/80 pt-2">
-                              <span className="flex items-center gap-1">
-                                <CheckSquare className="w-3 h-3" /> {tasksCount} tareas
-                              </span>
+                            <p className="text-xs text-slate-400 line-clamp-1 mt-0.5">{m.summary}</p>
+                            <div className="flex items-center justify-between mt-2 text-[11px] text-slate-500 border-t border-slate-800/70 pt-1.5">
+                              <div className="flex items-center gap-2.5">
+                                <span className="flex items-center gap-1">
+                                  <CheckSquare className="w-3 h-3" /> {tasksCount} tareas
+                                </span>
+                                {matsCount > 0 && (
+                                  <span className="text-amber-300/90 font-medium">📎 {matsCount}</span>
+                                )}
+                              </div>
                               <ChevronRight className="w-3.5 h-3.5 text-slate-600 group-hover:text-slate-300 transition-colors" />
                             </div>
                           </div>
@@ -749,8 +696,8 @@ const handleNewNote = (linkedMeeting = null) => {
               </div>
             </aside>
 
-            {/* Columna Derecha: Detalle de Reunion (oculta mientras hay grabación en vivo para expandir el Cockpit) */}
-            <section className={`lg:col-span-7 space-y-5 sm:space-y-6 ${recordingState.isRecording ? 'hidden' : (!showMobileDetail ? 'hidden lg:block' : 'block')}`}>
+            {/* Columna Derecha (8/12): Detalle de Reunion (oculta mientras hay grabación en vivo para expandir el Cockpit) */}
+            <section className={`lg:col-span-8 space-y-5 ${recordingState.isRecording ? 'hidden' : (!showMobileDetail ? 'hidden lg:block' : 'block')}`}>
               {/* Boton de regreso en vista movil */}
               <div className="lg:hidden">
                 <button

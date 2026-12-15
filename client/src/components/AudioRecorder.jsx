@@ -2183,7 +2183,7 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 w-full pt-1">
+          <div className="grid grid-cols-2 gap-2 w-full pt-1">
             <button
               type="button"
               onClick={handleResumeUnfinalized}
@@ -2312,52 +2312,25 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
             placeholder="Ej. Seminario o reunión (opcional, la IA lo titula)"
             className="w-full bg-slate-800/80 border border-slate-700/80 rounded-xl px-3.5 py-2.5 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-all"
           />
-          <div className="flex flex-wrap items-center justify-between gap-2 mt-2.5 pt-2 border-t border-slate-800/70">
-            <span className="text-[11px] text-slate-400 flex items-center gap-1.5 font-medium">
-              <Globe className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-              <span>Idioma del audio (minuta siempre en Español):</span>
-            </span>
-            <div className="inline-flex items-center bg-slate-950 p-0.5 rounded-xl border border-slate-800 gap-0.5">
-              {[
-                { id: 'auto', label: '🌐 Auto (Multi)' },
-                { id: 'es', label: '🇨🇷 Español' },
-                { id: 'en', label: '🇺🇸 English' }
-              ].map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => updateAudioLanguage(opt.id)}
-                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all ${
-                    audioLanguage === opt.id
-                      ? 'bg-indigo-600 text-white shadow-sm'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {canCaptureSystemAudio && (
-            <div className="flex flex-wrap items-center justify-between gap-2 mt-2 pt-2 border-t border-slate-800/70">
-              <span className="text-[11px] text-slate-400 flex items-center gap-1.5 font-medium">
-                <Monitor className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-                <span>Fuente de audio:</span>
+          <div className="space-y-2 mt-2.5 pt-2.5 border-t border-slate-800/70">
+            <div>
+              <span className="text-[11px] text-slate-400 flex items-center gap-1.5 font-medium mb-1">
+                <Globe className="w-3 h-3 text-indigo-400 shrink-0" />
+                <span>Idioma del audio</span>
               </span>
-              <div className="inline-flex items-center bg-slate-950 p-0.5 rounded-xl border border-slate-800 gap-0.5">
+              <div className="grid grid-cols-3 bg-slate-950 p-0.5 rounded-xl border border-slate-800 gap-1 w-full">
                 {[
-                  { id: 'mic', label: '🎙️ Micrófono' },
-                  { id: 'system', label: '🖥️ Sistema / Pestaña' },
-                  { id: 'both', label: '🎙️+🖥️ Ambos' }
+                  { id: 'auto', label: '🌐 Auto' },
+                  { id: 'es', label: '🇨🇷 Español' },
+                  { id: 'en', label: '🇺🇸 English' }
                 ].map((opt) => (
                   <button
                     key={opt.id}
                     type="button"
-                    onClick={() => updateAudioSource(opt.id)}
-                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all ${
-                      audioSource === opt.id
-                        ? 'bg-cyan-600 text-white shadow-sm'
+                    onClick={() => updateAudioLanguage(opt.id)}
+                    className={`py-1.5 px-2 rounded-lg text-[11px] font-semibold transition-all text-center truncate ${
+                      audioLanguage === opt.id
+                        ? 'bg-indigo-600 text-white shadow-sm'
                         : 'text-slate-400 hover:text-slate-200'
                     }`}
                   >
@@ -2365,17 +2338,42 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
                   </button>
                 ))}
               </div>
-              {(audioSource === 'system' || audioSource === 'both') ? (
-                <p className="w-full text-[10px] text-cyan-300/80 leading-snug">
-                  Para Zoom/Teams de escritorio: elige &quot;Toda la pantalla&quot; y marca la casilla &quot;Compartir audio del sistema&quot;.
-                </p>
-              ) : !isMobileDevice() && (
-                <p className="w-full text-[10px] text-slate-400 leading-snug">
-                  Para grabar Zoom/Teams sin eco ni distorsión de parlantes, selecciona <strong className="text-cyan-300">🖥️ Sistema / Pestaña</strong> → &quot;Toda la pantalla&quot; → marcar &quot;Compartir audio del sistema&quot;.
-                </p>
-              )}
             </div>
-          )}
+
+            {canCaptureSystemAudio && (
+              <div>
+                <span className="text-[11px] text-slate-400 flex items-center gap-1.5 font-medium mb-1">
+                  <Monitor className="w-3 h-3 text-cyan-400 shrink-0" />
+                  <span>Fuente de audio</span>
+                </span>
+                <div className="grid grid-cols-3 bg-slate-950 p-0.5 rounded-xl border border-slate-800 gap-1 w-full">
+                  {[
+                    { id: 'mic', label: '🎙️ Micrófono' },
+                    { id: 'system', label: '🖥️ Sistema' },
+                    { id: 'both', label: '🎙️+🖥️ Ambos' }
+                  ].map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => updateAudioSource(opt.id)}
+                      className={`py-1.5 px-2 rounded-lg text-[11px] font-semibold transition-all text-center truncate ${
+                        audioSource === opt.id
+                          ? 'bg-cyan-600 text-white shadow-sm'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+                {(audioSource === 'system' || audioSource === 'both') && (
+                  <p className="mt-1.5 text-[10px] text-cyan-300/80 leading-snug">
+                    En Zoom/Teams elige &quot;Toda la pantalla&quot; y marca &quot;Compartir audio del sistema&quot;.
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -2385,21 +2383,21 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
       {activeTab === 'record' && (
         <div>
           {!isRecording ? (
-            <div className="flex flex-col items-center justify-center py-6 sm:py-8">
+            <div className="flex flex-col items-center justify-center py-4">
               <button
                 onClick={() => startRecording(null)}
-                className="w-20 h-20 sm:w-24 sm:h-24 rounded-full bg-gradient-to-tr from-indigo-600 to-violet-600 hover:from-indigo-500 hover:to-violet-500 text-white flex items-center justify-center shadow-xl shadow-indigo-500/25 hover:scale-105 active:scale-95 transition-all duration-300 group"
+                className="w-16 h-16 rounded-full bg-gradient-to-tr from-indigo-600 to-violet-600 hover:from-indigo-500 hover:to-violet-500 text-white flex items-center justify-center shadow-lg shadow-indigo-500/25 hover:scale-105 active:scale-95 transition-all duration-300 group"
                 title="Iniciar grabacion y analisis en vivo"
               >
-                <Mic className="w-9 h-9 sm:w-10 sm:h-10 group-hover:scale-110 transition-transform" />
+                <Mic className="w-7 h-7 group-hover:scale-110 transition-transform" />
               </button>
-              <h4 className="mt-4 text-sm font-semibold text-slate-200">Iniciar Reunion en Vivo</h4>
-              <p className="text-xs text-slate-400 mt-1 max-w-sm text-center">
-                ProActur AI escuchara en tiempo real, extrayendo tareas, decisiones y consejos proactivos mientras conversas.
+              <h4 className="mt-3 text-sm font-semibold text-slate-200">Iniciar Reunión en Vivo</h4>
+              <p className="text-[11px] text-slate-400 mt-0.5 text-center">
+                Transcripción y análisis ejecutivo en tiempo real
               </p>
-              <div className="flex items-center gap-1.5 mt-3 text-[10px] text-emerald-400/80 bg-emerald-500/10 px-2.5 py-1 rounded-full border border-emerald-500/20">
+              <div className="flex items-center gap-1.5 mt-2.5 text-[10px] text-emerald-400/85 bg-emerald-500/10 px-2.5 py-0.5 rounded-full border border-emerald-500/20">
                 <ShieldCheck className="w-3 h-3" />
-                <span>Caja Negra Activa: Respaldo continuo en disco contra desconexiones o refrescos</span>
+                <span>Caja Negra Activa</span>
               </div>
             </div>
           ) : (
