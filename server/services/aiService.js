@@ -369,13 +369,16 @@ Debes responder ÚNICAMENTE con un objeto JSON válido (sin markdown, sin bloque
     const telecomReplacements = [
       [/\bBILAM\b/gi, 'VLAN'],
       [/\bIGNP\b/gi, 'IGMP'],
+      [/\bIGMP\s*B2\b/gi, 'IGMPv2'],
       [/\bWai[-\s]?Mashar\b/gi, 'Wireshark'],
       [/\bEgoiyuu?\b/gi, 'ONU'],
       [/\bOvanuels?\b/gi, 'ONUs'],
       [/\bGpong\b/gi, 'GPON'],
       [/\bXJS[-\s]?PON\b/gi, 'XGS-PON'],
       [/\bDFCB6\b/gi, 'DHCPv6'],
-      [/\bIPUES\s*6\b/gi, 'IPv6']
+      [/\bIPUES\s*6\b/gi, 'IPv6'],
+      [/\bVODR1600\b/gi, 'VODN1600'],
+      [/\bn\s*=\s*0\s*,\s*o\s*=\s*1\b/gi, 'M=0, O=1']
     ];
     let out = text;
     if (hasCctvContext) {
@@ -4078,15 +4081,18 @@ Responde ÚNICAMENTE con un objeto JSON válido (sin markdown):
       const m = r.meeting;
       const key = m.id || r.recencyIndex;
       const injectedTranscript = transcriptMap.get(key);
-      const topics = Array.isArray(m.keyTopics) && m.keyTopics.length > 0 ? m.keyTopics.join(', ') : '';
+      const topics = Array.isArray(m.keyTopics) && m.keyTopics.length > 0
+        ? this.normalizeDomainTerminology(m.keyTopics.join(', '))
+        : '';
+      const cleanSummary = m.summary ? this.normalizeDomainTerminology(m.summary) : 'No disponible';
       const decisions = Array.isArray(m.keyDecisions) && m.keyDecisions.length > 0
-        ? m.keyDecisions.map(d => `  • ${d}`).join('\n')
+        ? m.keyDecisions.map(d => `  • ${this.normalizeDomainTerminology(String(d || ''))}`).join('\n')
         : '';
       const tasks = Array.isArray(m.actionItems) && m.actionItems.length > 0
-        ? m.actionItems.map(a => `  • ${a.task || a} [Resp: ${a.assignee || 'Por asignar'} | Plazo: ${a.deadline || 'Pendiente'} | Estado: ${a.completed ? 'Completada' : 'Pendiente'}]`).join('\n')
+        ? m.actionItems.map(a => `  • ${this.normalizeDomainTerminology(String(a.task || a || ''))} [Resp: ${a.assignee || 'Por asignar'} | Plazo: ${a.deadline || 'Pendiente'} | Estado: ${a.completed ? 'Completada' : 'Pendiente'}]`).join('\n')
         : '';
       const advice = Array.isArray(m.proactiveAdvice) && m.proactiveAdvice.length > 0
-        ? m.proactiveAdvice.map(a => `  • ${a}`).join('\n')
+        ? m.proactiveAdvice.map(a => `  • ${this.normalizeDomainTerminology(String(a || ''))}`).join('\n')
         : '';
       const materialsBlock = materialsMap.get(key) || '';
 
@@ -4094,7 +4100,7 @@ Responde ÚNICAMENTE con un objeto JSON válido (sin markdown):
         `=== REUNIÓN #${idx + 1}: "${m.title || 'Sin título'}" ===`,
         `Fecha: ${r.dateInfo.formatted}${m.sessionType ? ` | Tipo: ${m.sessionType}` : ''}`,
         topics ? `Temas clave: ${topics}` : null,
-        `Resumen ejecutivo: ${m.summary || 'No disponible'}`,
+        `Resumen ejecutivo: ${cleanSummary}`,
         decisions ? `Decisiones y acuerdos:\n${decisions}` : null,
         tasks ? `Tareas y compromisos:\n${tasks}` : null,
         advice ? `Alertas / consejos:\n${advice}` : null,
@@ -4129,6 +4135,9 @@ Tu tono es natural, humano, directo, riguroso y de primer nivel mundial (españo
     const prompt = `${personaHeader}
 
 FECHA Y HORA ACTUAL (Costa Rica): ${nowCR}
+
+PREGUNTA PRIORITARIA DE CÉSAR (responde directa y completamente TODOS los incisos solicitados, sin cambiarla por un briefing genérico):
+"${question}"
 ${financeBrief ? `\n${financeBrief}\n` : ''}
 ARCHIVO DE REUNIONES Y TRANSCRIPCIONES (${rankedMeetings.length} registradas; ${transcriptsIncludedCount} con transcripción detallada inyectada):
 ${meetingsContext || 'No hay reuniones registradas aún.'}
@@ -4348,6 +4357,9 @@ ESTÁNDAR OBLIGATORIO DE EXCELENCIA (PRIMER NIVEL MUNDIAL):
     return `
 ${header}
 
+PREGUNTA PRIORITARIA DEL USUARIO (responde directamente todos los puntos solicitados):
+"${question}"
+
 SESIÓN:
 - TÍTULO: ${title || 'Sesión'}
 ${date ? `- FECHA: ${date}\n` : ''}- TEMAS CLAVE: ${topicsStr || 'No especificados'}
@@ -4441,14 +4453,40 @@ INSTRUCCIONES:
     const groqOrSmallPrompt = compactPrompt || prompt;
     let fallbackWebCache = null;
 
+    const clipPromptPreservingTail = (text = '', maxChars = 58000, tailKeep = 7000) => {
+      const str = String(text || '');
+      if (str.length <= maxChars) return str;
+      const safeTail = Math.min(tailKeep, Math.floor(maxChars * 0.35));
+      const headLen = Math.max(1000, maxChars - safeTail - 12);
+      return `${str.slice(0, headLen)}\n...\n${str.slice(-safeTail)}`;
+    };
+
+    const appendWebSafely = (baseText = '', extraWebText = '', maxChars = 58000, tailKeep = 7000) => {
+      const str = String(baseText || '');
+      const cleanExtra = extraWebText ? String(extraWebText).slice(0, 2500) : '';
+      if (!cleanExtra) return clipPromptPreservingTail(str, maxChars, tailKeep);
+      if (str.length + cleanExtra.length <= maxChars) {
+        return `${str}\n${cleanExtra}`;
+      }
+      const markerIdx = str.lastIndexOf('\nCONSULTA ACTUAL');
+      const altIdx = markerIdx !== -1 ? markerIdx : str.lastIndexOf('\nPREGUNTA DEL USUARIO');
+      if (altIdx > 1000) {
+        const tailBlock = `${cleanExtra}\n${str.slice(altIdx)}`;
+        const headBudget = Math.max(1000, maxChars - tailBlock.length - 12);
+        if (tailBlock.length < maxChars - 1200) {
+          return `${str.slice(0, headBudget)}\n...\n${tailBlock}`;
+        }
+      }
+      return clipPromptPreservingTail(str, maxChars, tailKeep);
+    };
+
     const buildGroqSafePrompt = (basePrompt, extraWebText = '') => {
       const sourceText = String(ultraCompactPrompt || basePrompt || '');
-      const cleanExtra = extraWebText ? String(extraWebText).slice(0, 2000) : '';
-      const combined = cleanExtra && (sourceText.length + cleanExtra.length <= 24500)
-        ? `${sourceText}${cleanExtra}`
-        : sourceText;
-      if (combined.length <= 24500) return combined;
-      return `${combined.slice(0, 19000)}\n...\n${combined.slice(-5000)}`;
+      return appendWebSafely(sourceText, extraWebText, 24500, 5500);
+    };
+
+    const buildStandardSafePrompt = (basePrompt, extraWebText = '') => {
+      return appendWebSafely(basePrompt, extraWebText, 58000, 7500);
     };
 
     const mergeSources = (extraSources = []) => {
@@ -4621,9 +4659,7 @@ INSTRUCCIONES:
         } else if (provider === 'cerebras' && config.CEREBRAS_API_KEY) {
           const web = await getWebSupplement();
           if (getRemainingMs() < 3500) break;
-          const nonGroqPrompt = web.contextText && ((groqOrSmallPrompt.length + web.contextText.length) <= 60000)
-            ? `${groqOrSmallPrompt}${web.contextText}`
-            : groqOrSmallPrompt.slice(0, 60000);
+          const nonGroqPrompt = buildStandardSafePrompt(groqOrSmallPrompt, web.contextText);
           const cerTimeout = Math.min(14000, Math.max(2500, getRemainingMs() - 1200));
           const ans = await this.callCerebras(
             nonGroqPrompt,
@@ -4644,9 +4680,7 @@ INSTRUCCIONES:
         } else if (provider === 'openrouter' && config.OPENROUTER_API_KEY) {
           const web = await getWebSupplement();
           if (getRemainingMs() < 3500) break;
-          const nonGroqPrompt = web.contextText && ((groqOrSmallPrompt.length + web.contextText.length) <= 60000)
-            ? `${groqOrSmallPrompt}${web.contextText}`
-            : groqOrSmallPrompt.slice(0, 60000);
+          const nonGroqPrompt = buildStandardSafePrompt(groqOrSmallPrompt, web.contextText);
           const orTimeout = Math.min(14000, Math.max(2500, getRemainingMs() - 1200));
           const ans = await this.callOpenRouter(
             nonGroqPrompt,
