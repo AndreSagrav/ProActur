@@ -552,6 +552,11 @@ class ModelRegistryService {
    */
   recordFailure(provider, model, errorMessage = '') {
     const id = `${provider}:${model}`;
+    if (/(?:\(413\)|request too large|payload too large|context_length_exceeded|maximum context length|prompt is too long)/i.test(String(errorMessage || ''))) {
+      console.warn(`[CircuitBreaker] Ignorando error de tamaño de payload para ${id} (el modelo sigue sano).`);
+      return;
+    }
+
     const existing = this.modelsMap.get(id) || {
       id,
       provider,

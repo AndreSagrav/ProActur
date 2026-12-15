@@ -583,52 +583,118 @@ Debes responder ÚNICAMENTE con un objeto JSON válido (sin markdown, sin bloque
     return `${base} ${next}`.trim();
   }
 
+  _extractTechnicalKeywords(text = '') {
+    const rawStr = String(text || '');
+    const stopWords = new Set([
+      'como', 'cual', 'cuales', 'quien', 'quienes', 'cuando', 'donde', 'porque', 'para',
+      'sobre', 'entre', 'este', 'esta', 'estos', 'estas', 'todo', 'toda', 'todos', 'todas',
+      'algo', 'dijo', 'dijeron', 'hablo', 'hablaron', 'reunion', 'reuniones', 'seminario',
+      'clase', 'resumen', 'tema', 'temas', 'selecciona', 'opcion', 'opciones', 'puede',
+      'puedes', 'pueden', 'solo', 'sola', 'parte', 'siempre', 'posible', 'forma', 'elementos',
+      'diferencia', 'siguiente', 'siguientes', 'respuesta', 'respuestas', 'correcta', 'incorrecta',
+      'pregunta', 'preguntas', 'sistema', 'tambien', 'tiene', 'tienen', 'permite', 'permiten',
+      'dobby', 'favor', 'dime', 'explica', 'explicame', 'buscar', 'busca', 'internet',
+      'transcripcion', 'transcripciones', 'ultimos', 'ultimo', 'ultima', 'dias', 'semana',
+      'video', 'equipo', 'equipos', 'falla', 'fallas', 'valor', 'valores', 'parametro',
+      'parametros', 'protocolo', 'protocolos', 'configuracion', 'comando', 'comandos',
+      'indica', 'segun', 'exacto', 'exactos', 'exacta', 'prueba', 'debe', 'deben',
+      'capacitacion', 'sesion', 'sesiones', 'material', 'materiales', 'escenario',
+      'escenarios', 'tecnico', 'tecnica', 'tecnicos', 'archivo', 'archivos', 'usuario',
+      'red', 'redes', 'puerto', 'puertos', 'canal', 'canales', 'modo', 'modos', 'caso',
+      'casos', 'punto', 'puntos', 'paso', 'pasos', 'usando', 'desde', 'hasta', 'antes',
+      'despues', 'hacer', 'realizar', 'nivel', 'nombre', 'modelo', 'tipo'
+    ]);
+
+    const shortTechWhitelist = new Set([
+      'onu', 'olt', 'odn', 'sip', 'nat', 'alg', 'mru', 'lcp', 'stb', 'pon', 'p2p',
+      'dfs', 'ac', 'ap', 'ra', 'rx', 'tx', 'qos', 'cli', 'wan', 'lan', 'dns', 'arp',
+      'mac', 'ip', 'tv', 'db', 'dbm', 'ns', 'nm', 'acs', 'cpe', 'tr', 'voip', 'iptv',
+      'igmp', 'stun', 'otdr', 'ince', 'vlan', 'dhcp', 'gpon', 'epon', 'omci', 'vsol',
+      'wifi', 'soap', 'http', 'udp', 'tcp', 'rtp', 'rtcp', 'pppoe', 'slaac', 'ipv4',
+      'ipv6', 'onus'
+    ]);
+
+    const norm = this.normalizeCompareKey(rawStr);
+    const rawIdentifiers = [];
+    // Capturar códigos compuestos como tr-069 -> tr069, m=0, o=1, 25dB, etc.
+    const compactMatches = rawStr.match(/[a-zA-Z0-9]+(?:[-_.][a-zA-Z0-9]+)+|[a-zA-Z]=[01]/g) || [];
+    for (const cm of compactMatches) {
+      const collapsed = this.normalizeCompareKey(cm).replace(/\s+/g, '');
+      if (collapsed.length >= 3) rawIdentifiers.push(collapsed);
+      if (cm.includes('_')) rawIdentifiers.push(cm.toLowerCase());
+    }
+
+    const candidates = [...norm.split(' '), ...rawIdentifiers].filter(Boolean);
+    const keywords = [];
+    const seen = new Set();
+    const rareTechTokens = new Set();
+
+    for (const token of candidates) {
+      if (!token || seen.has(token)) continue;
+      if (stopWords.has(token)) continue;
+
+      const isWhitelisted = shortTechWhitelist.has(token);
+      const hasDigit = /\d/.test(token);
+      const hasUnderscore = token.includes('_');
+      const keep = isWhitelisted || (hasDigit && token.length >= 3) || token.length >= 4;
+      if (!keep) continue;
+
+      seen.add(token);
+      keywords.push(token);
+
+      if (isWhitelisted || hasDigit || hasUnderscore || token.length >= 7) {
+        rareTechTokens.add(token);
+      }
+    }
+
+    return { keywords, rareTechTokens };
+  }
+
+  _countTokenMatches(normText = '', token = '', maxCap = 3) {
+    if (!normText || !token) return 0;
+    if (token.length <= 3) {
+      const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const re = new RegExp(`(?:^|[^a-z0-9_])${escaped}(?:$|[^a-z0-9_])`, 'g');
+      let count = 0;
+      while (re.exec(normText) !== null) {
+        count += 1;
+        if (count >= maxCap) break;
+      }
+      return count;
+    }
+    if (!normText.includes(token)) return 0;
+    return Math.min(maxCap, normText.split(token).length - 1);
+  }
+
   buildSmartTranscriptContext(transcript = '', question = '', maxChars = 90000) {
     const text = (transcript || '').trim();
     if (!text) return 'Transcripción no disponible aún.';
     if (text.length <= maxChars) return text;
 
-    // Extraer palabras clave únicas de la pregunta para rescatar fragmentos relevantes del centro
-    const stopWords = new Set([
-      'como', 'cual', 'cuales', 'quien', 'quienes', 'cuando', 'donde', 'porque', 'para',
-      'sobre', 'entre', 'este', 'esta', 'estos', 'estas', 'todo', 'toda', 'todos', 'todas',
-      'algo', 'dijo', 'dijeron', 'hablo', 'hablaron', 'reunion', 'seminario', 'clase',
-      'resumen', 'tema', 'temas', 'selecciona', 'opcion', 'opciones', 'puede', 'puedes',
-      'pueden', 'solo', 'sola', 'parte', 'siempre', 'posible', 'forma', 'elementos',
-      'diferencia', 'siguiente', 'siguientes', 'respuesta', 'correcta', 'incorrecta',
-      'pregunta', 'sistema', 'tambien', 'tiene', 'tienen', 'permite', 'permiten'
-    ]);
-    const keywords = [...new Set(
-      this.normalizeCompareKey(question)
-        .split(' ')
-        .filter(w => w.length >= 4 && !stopWords.has(w))
-    )];
+    const { keywords, rareTechTokens } = this._extractTechnicalKeywords(question);
 
     const hasKeywords = keywords.length > 0;
     const headSize = Math.floor(maxChars * (hasKeywords ? 0.08 : 0.14)); // Apertura
     const tailSize = Math.floor(maxChars * (hasKeywords ? 0.12 : 0.36)); // Lo más reciente
-    const middleBudget = maxChars - headSize - tailSize;
+    const middleBudget = Math.max(200, maxChars - headSize - tailSize);
 
     const head = text.slice(0, headSize);
     const tail = text.slice(-tailSize);
     const middleText = text.slice(headSize, text.length - tailSize);
 
-    const chunkSize = 2000;
-    const stride = hasKeywords ? 1200 : chunkSize;
+    const chunkSize = maxChars <= 5000 ? 650 : (maxChars <= 15000 ? 1100 : 1800);
+    const stride = hasKeywords ? Math.max(300, Math.floor(chunkSize * 0.55)) : chunkSize;
     const chunks = [];
     for (let i = 0; i < middleText.length; i += stride) {
       const slice = middleText.slice(i, i + chunkSize);
       const norm = this.normalizeCompareKey(slice);
-      let distinctMatches = 0;
-      let totalHits = 0;
+      let score = 0;
       for (const kw of keywords) {
-        if (norm.includes(kw)) {
-          distinctMatches += 1;
-          const matches = norm.split(kw).length - 1;
-          totalHits += Math.min(matches, 3);
+        const matches = this._countTokenMatches(norm, kw, 3);
+        if (matches > 0) {
+          score += (rareTechTokens.has(kw) ? 16 : 8) + matches * 2;
         }
       }
-      const score = distinctMatches * 10 + totalHits;
       chunks.push({ idx: i, slice, score });
       if (i + chunkSize >= middleText.length) break;
     }
@@ -1755,7 +1821,7 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown):
     return 'reunion';
   }
 
-  _formatSupportMaterialsContext(materials = [], maxChars = 90000) {
+  _formatSupportMaterialsContext(materials = [], maxChars = 90000, query = '') {
     if (!Array.isArray(materials) || materials.length === 0) return '';
     const labels = {
       pdf: 'PDF / PRESENTACIÓN VISUAL',
@@ -1765,9 +1831,10 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown):
       link: 'ENLACE TÉCNICO',
       text: 'DOCUMENTO DE TEXTO'
     };
-    const perItemBudget = Math.max(1500, Math.floor(maxChars / Math.min(materials.length, 8)));
+    const perItemBudget = Math.max(800, Math.floor(maxChars / Math.min(materials.length, 8)));
     const blocks = [];
     let totalLen = 0;
+    const hasQuery = Boolean(query && String(query).trim().length >= 3);
 
     for (let i = 0; i < materials.length; i++) {
       const m = materials[i];
@@ -1781,16 +1848,27 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown):
       const hasDistinctTranscript = rawTranscript && rawTranscript.length > 40 && rawTranscript !== rawContent;
 
       const overhead = (m.title || '').length + (m.summary || '').length + insights.length + 180;
-      const remainingBudget = Math.max(500, perItemBudget - overhead);
+      const remainingBudget = Math.max(400, perItemBudget - overhead);
       const contentBudget = hasDistinctTranscript ? Math.floor(remainingBudget * 0.45) : remainingBudget;
-      const transcriptBudget = hasDistinctTranscript ? Math.max(400, remainingBudget - contentBudget) : 0;
+      const transcriptBudget = hasDistinctTranscript ? Math.max(300, remainingBudget - contentBudget) : 0;
 
-      const slicedContent = rawContent.length > contentBudget
-        ? `${rawContent.slice(0, contentBudget)}... [recortado]`
-        : rawContent;
-      const slicedTranscript = hasDistinctTranscript
-        ? (rawTranscript.length > transcriptBudget ? `${rawTranscript.slice(0, transcriptBudget)}... [recortado]` : rawTranscript)
-        : '';
+      let slicedContent = rawContent;
+      if (rawContent.length > contentBudget) {
+        slicedContent = (hasQuery && contentBudget >= 600)
+          ? this.buildSmartTranscriptContext(rawContent, query, contentBudget)
+          : `${rawContent.slice(0, contentBudget)}... [recortado]`;
+      }
+
+      let slicedTranscript = '';
+      if (hasDistinctTranscript) {
+        if (rawTranscript.length > transcriptBudget) {
+          slicedTranscript = (hasQuery && transcriptBudget >= 600)
+            ? this.buildSmartTranscriptContext(rawTranscript, query, transcriptBudget)
+            : `${rawTranscript.slice(0, transcriptBudget)}... [recortado]`;
+        } else {
+          slicedTranscript = rawTranscript;
+        }
+      }
 
       const block = [
         `--- [${tag} #${i + 1}: "${m.title || 'Sin título'}"] ---`,
@@ -1807,7 +1885,11 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown):
       totalLen += block.length + 2;
     }
 
-    return blocks.join('\n\n');
+    const joined = blocks.join('\n\n');
+    if (joined.length > maxChars) {
+      return `${joined.slice(0, Math.max(120, maxChars - 18))}\n... [recortado]`;
+    }
+    return joined;
   }
 
   _extractYoutubeId(rawUrl = '') {
@@ -3451,49 +3533,79 @@ Responde ÚNICAMENTE con un objeto JSON válido (sin markdown):
     const weekdays = ['lunes', 'martes', 'miercoles', 'jueves', 'viernes', 'sabado', 'domingo'];
     const mentionedWeekdays = new Set(weekdays.filter(w => normQuery.includes(w)));
 
-    const stopWords = new Set([
-      'como', 'cual', 'cuales', 'quien', 'quienes', 'cuando', 'donde', 'porque', 'para',
-      'sobre', 'entre', 'este', 'esta', 'estos', 'estas', 'todo', 'toda', 'todos', 'todas',
-      'algo', 'dijo', 'dijeron', 'hablo', 'hablaron', 'reunion', 'reuniones', 'resumen',
-      'tema', 'temas', 'puede', 'puedes', 'pueden', 'solo', 'forma', 'tambien', 'tiene',
-      'tienen', 'dobby', 'favor', 'dime', 'explica', 'explicame', 'buscar', 'busca', 'internet',
-      'transcripcion', 'transcripciones', 'ultimos', 'ultimo', 'ultima', 'dias', 'semana'
-    ]);
-    const keywords = [...new Set(
-      normQuery.split(' ').filter(w => w.length >= 4 && !stopWords.has(w))
-    )];
+    const { keywords, rareTechTokens } = this._extractTechnicalKeywords(combinedQuery);
 
     const sortedNewest = [...(meetingsList || [])].sort(
       (a, b) => new Date(b?.createdAt || b?.date || 0).getTime() - new Date(a?.createdAt || a?.date || 0).getTime()
     );
 
-    return sortedNewest.map((m, idx) => {
+    const scoreTokensAgainstFields = (kwList, rareSet, titleMetaNorm, materialsNorm, transcriptNorm, hasMaterials) => {
+      let kwScore = 0;
+      let txHits = 0;
+      let matMatched = false;
+
+      for (const kw of kwList) {
+        const isRare = rareSet.has(kw);
+        if (titleMetaNorm && this._countTokenMatches(titleMetaNorm, kw, 1) > 0) {
+          kwScore += isRare ? 22 : 12;
+        }
+        if (materialsNorm && this._countTokenMatches(materialsNorm, kw, 1) > 0) {
+          matMatched = true;
+          kwScore += isRare ? 26 : 14;
+        }
+        if (transcriptNorm) {
+          const occurrences = this._countTokenMatches(transcriptNorm, kw, 2);
+          if (occurrences > 0) {
+            txHits += occurrences;
+            kwScore += isRare ? 14 : 6;
+          }
+        }
+      }
+
+      if (hasMaterials && matMatched) {
+        kwScore += 10;
+      }
+
+      return { kwScore, txHits };
+    };
+
+    const evaluated = sortedNewest.map((m, idx) => {
       const dateInfo = this._formatMeetingDateCR(m.createdAt || m.date, nowMs);
       const cleanTranscript = this.collapseWhisperLoops(this.normalizeDomainTerminology((m.transcript || '').trim()));
-      const metaText = this.normalizeCompareKey([
+      const hasMaterials = Array.isArray(m.supportMaterials) && m.supportMaterials.length > 0;
+
+      const titleMetaNorm = this.normalizeCompareKey([
         m.title,
         m.summary,
         m.sessionType,
         ...(Array.isArray(m.keyTopics) ? m.keyTopics : []),
         ...(Array.isArray(m.keyDecisions) ? m.keyDecisions : []),
         ...(Array.isArray(m.actionItems) ? m.actionItems.map(a => `${a.task || ''} ${a.assignee || ''}`) : []),
-        ...(Array.isArray(m.tags) ? m.tags : []),
-        ...(Array.isArray(m.supportMaterials)
-          ? m.supportMaterials.map(sm => `${sm.title || ''} ${sm.summary || ''} ${(sm.visualInsights || []).join(' ')} ${(sm.extractedContent || '').slice(0, 4000)}`)
-          : [])
+        ...(Array.isArray(m.tags) ? m.tags : [])
       ].filter(Boolean).join(' '));
+
+      const materialsNorm = hasMaterials
+        ? this.normalizeCompareKey(
+            m.supportMaterials.map(sm => [
+              sm.title || '',
+              sm.summary || '',
+              Array.isArray(sm.visualInsights) ? sm.visualInsights.join(' ') : '',
+              (sm.extractedContent || '').slice(0, 30000),
+              (sm.transcript || '').slice(0, 15000)
+            ].join(' ')).join(' ')
+          )
+        : '';
+
       const transcriptNorm = cleanTranscript ? this.normalizeCompareKey(cleanTranscript) : '';
 
-      let keywordScore = 0;
-      let transcriptHits = 0;
-      for (const kw of keywords) {
-        if (metaText.includes(kw)) keywordScore += 14;
-        if (transcriptNorm && transcriptNorm.includes(kw)) {
-          const occurrences = Math.min(4, transcriptNorm.split(kw).length - 1);
-          transcriptHits += occurrences;
-          keywordScore += 10 + occurrences * 2;
-        }
-      }
+      const { kwScore, txHits } = scoreTokensAgainstFields(
+        keywords,
+        rareTechTokens,
+        titleMetaNorm,
+        materialsNorm,
+        transcriptNorm,
+        hasMaterials
+      );
 
       // Bonus por recencia real (especialmente últimos 4 días para análisis de jornadas recientes)
       let recencyScore = 0;
@@ -3514,12 +3626,62 @@ Responde ÚNICAMENTE con un objeto JSON válido (sin markdown):
         meeting: m,
         cleanTranscript,
         dateInfo,
-        keywordScore,
-        transcriptHits,
-        score: keywordScore + recencyScore + transcriptBonus,
-        recencyIndex: idx
+        keywordScore: kwScore,
+        transcriptHits: txHits,
+        score: kwScore + recencyScore + transcriptBonus,
+        recencyIndex: idx,
+        _fields: { titleMetaNorm, materialsNorm, transcriptNorm, hasMaterials }
       };
-    }).sort((a, b) => b.score - a.score || a.recencyIndex - b.recencyIndex);
+    });
+
+    // Cobertura garantizada para preguntas multi-parte (ej. exámenes de 2 a 7 sub-preguntas numeradas)
+    const rawQ = String(question || '').trim();
+    const subParts = rawQ
+      .split(/(?=(?:^|\n|\s)(?:\d+[).:-]|[•*-])\s+)/)
+      .map(s => s.trim())
+      .filter(s => s.length >= 18)
+      .slice(0, 7);
+
+    if (subParts.length >= 2) {
+      const coveredMeetings = new Map();
+      for (const sub of subParts) {
+        const { keywords: subKws, rareTechTokens: subRare } = this._extractTechnicalKeywords(sub);
+        if (subKws.length === 0) continue;
+
+        let bestItem = null;
+        let bestSubScore = 0;
+        for (const item of evaluated) {
+          const { kwScore: subScore } = scoreTokensAgainstFields(
+            subKws,
+            subRare,
+            item._fields.titleMetaNorm,
+            item._fields.materialsNorm,
+            item._fields.transcriptNorm,
+            item._fields.hasMaterials
+          );
+          if (subScore >= 18 && subScore > bestSubScore) {
+            bestSubScore = subScore;
+            bestItem = item;
+          }
+        }
+
+        if (bestItem) {
+          const key = bestItem.meeting.id || bestItem.recencyIndex;
+          coveredMeetings.set(key, (coveredMeetings.get(key) || 0) + 1);
+        }
+      }
+
+      for (const item of evaluated) {
+        const key = item.meeting.id || item.recencyIndex;
+        if (coveredMeetings.has(key)) {
+          item.score += 180;
+        }
+      }
+    }
+
+    return evaluated
+      .map(({ _fields, ...rest }) => rest)
+      .sort((a, b) => b.score - a.score || a.recencyIndex - b.recencyIndex);
   }
 
   /**
@@ -3830,9 +3992,12 @@ Responde ÚNICAMENTE con un objeto JSON válido (sin markdown):
     researchDossier = '',
     persona = 'second_brain',
     maxTotalTranscriptChars = 260000,
+    maxTotalMaterialsChars = 90000,
     maxMeetingsWithTranscript = 12,
     maxMetadataMeetings = 25,
-    maxNoteChars = 1500
+    maxNoteChars = 1500,
+    maxNotesCount = 16,
+    maxHistoryItems = 8
   }) {
     const nowCR = (() => {
       try {
@@ -3860,11 +4025,12 @@ Responde ÚNICAMENTE con un objeto JSON válido (sin markdown):
     // Seleccionar qué reuniones llevarán transcripción completa/inteligente
     const withTranscript = rankedMeetings.filter(r => r.cleanTranscript.length > 0);
     const chosenForTranscript = withTranscript.slice(0, maxMeetingsWithTranscript);
-    const chosenIds = new Set(chosenForTranscript.map(r => r.meeting.id || r.recencyIndex));
 
     const totalChosenChars = chosenForTranscript.reduce((acc, r) => acc + r.cleanTranscript.length, 0);
     const totalScore = chosenForTranscript.reduce((acc, r) => acc + Math.max(10, r.score), 0) || 1;
-    const minPerMeeting = maxTotalTranscriptChars >= 100000 ? 6000 : 2500;
+    const minPerMeeting = maxTotalTranscriptChars >= 100000
+      ? 6000
+      : Math.min(2500, Math.floor(maxTotalTranscriptChars / Math.max(1, chosenForTranscript.length)));
 
     let transcriptsIncludedCount = 0;
     let totalTranscriptCharsInjected = 0;
@@ -3884,7 +4050,29 @@ Responde ÚNICAMENTE con un objeto JSON válido (sin markdown):
       totalTranscriptCharsInjected += textToInclude.length;
     }
 
-    // Ordenar las reuniones del contexto combinando las elegidas por relevancia + recientes para claridad cronológica
+    // Presupuesto estricto para material visual/PDFs solo en las reuniones principales seleccionadas
+    const withMaterials = rankedMeetings.filter(r => Array.isArray(r.meeting.supportMaterials) && r.meeting.supportMaterials.length > 0);
+    const chosenForMaterials = withMaterials.slice(0, maxMeetingsWithTranscript);
+    const totalMatScore = chosenForMaterials.reduce((acc, r) => acc + Math.max(10, r.score), 0) || 1;
+    const minMatBudget = chosenForMaterials.length > 0
+      ? Math.min(1800, Math.floor(maxTotalMaterialsChars / chosenForMaterials.length))
+      : 0;
+    const materialsMap = new Map();
+    for (const r of chosenForMaterials) {
+      const key = r.meeting.id || r.recencyIndex;
+      const proportionalMat = Math.floor((Math.max(10, r.score) / totalMatScore) * maxTotalMaterialsChars);
+      const matBudget = Math.max(minMatBudget, proportionalMat);
+      const formattedMat = this._formatSupportMaterialsContext(
+        r.meeting.supportMaterials || [],
+        matBudget,
+        queryForSmartSlice
+      );
+      if (formattedMat) {
+        materialsMap.set(key, formattedMat);
+      }
+    }
+
+    // Construir bloque de reuniones combinando transcripciones + materiales de apoyo dentro de sus presupuestos
     const topMeetings = rankedMeetings.slice(0, maxMetadataMeetings);
     const meetingsContext = topMeetings.map((r, idx) => {
       const m = r.meeting;
@@ -3900,10 +4088,7 @@ Responde ÚNICAMENTE con un objeto JSON válido (sin markdown):
       const advice = Array.isArray(m.proactiveAdvice) && m.proactiveAdvice.length > 0
         ? m.proactiveAdvice.map(a => `  • ${a}`).join('\n')
         : '';
-      const materialsBlock = this._formatSupportMaterialsContext(
-        m.supportMaterials || [],
-        maxTotalTranscriptChars >= 100000 ? 24000 : 5000
-      );
+      const materialsBlock = materialsMap.get(key) || '';
 
       return [
         `=== REUNIÓN #${idx + 1}: "${m.title || 'Sin título'}" ===`,
@@ -3920,7 +4105,7 @@ Responde ÚNICAMENTE con un objeto JSON válido (sin markdown):
       ].filter(Boolean).join('\n');
     }).join('\n\n');
 
-    const recentNotes = (notesList || []).slice(0, 20);
+    const recentNotes = (notesList || []).slice(0, maxNotesCount);
     const notesContext = recentNotes.map((n, idx) => {
       const cleanNote = n.contentText ? n.contentText.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().substring(0, maxNoteChars) : 'Dibujo o nota manuscrita';
       return [
@@ -3931,7 +4116,7 @@ Responde ÚNICAMENTE con un objeto JSON válido (sin markdown):
     }).join('\n---\n');
 
     const recentHistory = (Array.isArray(history) ? history : [])
-      .slice(-8)
+      .slice(-Math.max(1, maxHistoryItems))
       .map(h => `${h.role === 'user' ? 'César' : (persona === 'dobby' ? 'Dobby' : 'Asistente')}: ${h.text}`)
       .join('\n');
 
@@ -3981,16 +4166,23 @@ ESTÁNDAR OBLIGATORIO DE EXCELENCIA (PRIMER NIVEL MUNDIAL):
     if (!rankedMeetings || rankedMeetings.length === 0) {
       return 'No fue posible conectar con los modelos remotos en este instante y aún no hay reuniones guardadas en el historial.';
     }
-    const top = rankedMeetings.slice(0, 3);
+    const top = rankedMeetings.slice(0, 5);
     const lines = [
       '⚠️ Los proveedores remotos de IA no respondieron en este instante, pero rescaté estos fragmentos directos de tus registros locales/nube:\n'
     ];
     for (const r of top) {
       const m = r.meeting;
-      const excerpt = r.cleanTranscript
-        ? this.buildSmartTranscriptContext(r.cleanTranscript, question, 900)
-        : (m.summary || 'Sin resumen');
-      lines.push(`• **${m.title || 'Reunión'}** (${r.dateInfo.formatted}):\n${excerpt}\n`);
+      const matBlock = Array.isArray(m.supportMaterials) && m.supportMaterials.length > 0
+        ? this._formatSupportMaterialsContext(m.supportMaterials, 550, question)
+        : '';
+      const txExcerpt = r.cleanTranscript
+        ? this.buildSmartTranscriptContext(r.cleanTranscript, question, matBlock ? 450 : 850)
+        : '';
+      const body = [
+        matBlock ? `Material de apoyo:\n${matBlock}` : '',
+        txExcerpt || m.summary || 'Sin resumen'
+      ].filter(Boolean).join('\n\n');
+      lines.push(`• **${m.title || 'Reunión'}** (${r.dateInfo.formatted}):\n${body}\n`);
     }
     lines.push('Intenta repetir la consulta en unos segundos para el análisis profundo completo.');
     return lines.join('\n');
@@ -3998,7 +4190,7 @@ ESTÁNDAR OBLIGATORIO DE EXCELENCIA (PRIMER NIVEL MUNDIAL):
 
   /**
    * Segundo Cerebro de Primer Nivel:
-   * - Lee transcripciones completas multi-reunión (hasta 260,000 chars en Gemini 1M)
+   * - Lee transcripciones completas y materiales visuales multi-reunión (con presupuesto por proveedor)
    * - Selecciona dinámicamente el mejor modelo gratuito vivo vía ModelRegistryService + Circuit Breaker
    * - Activa Google Search Grounding nativo para despejar dudas técnicas o validar hechos en la web
    */
@@ -4016,12 +4208,12 @@ ESTÁNDAR OBLIGATORIO DE EXCELENCIA (PRIMER NIVEL MUNDIAL):
     const rankedMeetings = this._rankMeetingsForQuestion(meetingsList || [], question, history);
 
     // Contexto compacto reservado SOLO si Gemini falla y hay que investigar para Groq/Cerebras/OpenRouter
-    const contextBrief = rankedMeetings.slice(0, 3).map((r, i) => {
+    const contextBrief = rankedMeetings.slice(0, 4).map((r, i) => {
       const m = r.meeting;
       const matNames = Array.isArray(m.supportMaterials) && m.supportMaterials.length > 0
         ? `Materiales: ${m.supportMaterials.map(sm => sm.title).filter(Boolean).join(', ')}`
         : '';
-      const snippet = r.cleanTranscript ? this.buildSmartTranscriptContext(r.cleanTranscript, question, 1400) : '';
+      const snippet = r.cleanTranscript ? this.buildSmartTranscriptContext(r.cleanTranscript, question, 1000) : '';
       return `Reunión #${i + 1}: "${m.title || 'Sin título'}" (${r.dateInfo.formatted})\nTemas: ${(m.keyTopics || []).join(', ')}\nResumen: ${m.summary || ''}\n${matNames}\nExtracto: ${snippet}`;
     }).join('\n---\n');
 
@@ -4032,10 +4224,13 @@ ESTÁNDAR OBLIGATORIO DE EXCELENCIA (PRIMER NIVEL MUNDIAL):
       history,
       financeBrief,
       persona,
-      maxTotalTranscriptChars: 260000,
-      maxMeetingsWithTranscript: 12,
-      maxMetadataMeetings: 25,
-      maxNoteChars: 1500
+      maxTotalTranscriptChars: 115000,
+      maxTotalMaterialsChars: 85000,
+      maxMeetingsWithTranscript: 8,
+      maxMetadataMeetings: 12,
+      maxNoteChars: 900,
+      maxNotesCount: 14,
+      maxHistoryItems: 8
     });
 
     const compactBuilt = this._buildSecondBrainPrompt({
@@ -4045,10 +4240,29 @@ ESTÁNDAR OBLIGATORIO DE EXCELENCIA (PRIMER NIVEL MUNDIAL):
       history,
       financeBrief,
       persona,
-      maxTotalTranscriptChars: 32000,
+      maxTotalTranscriptChars: 18000,
+      maxTotalMaterialsChars: 24000,
       maxMeetingsWithTranscript: 6,
-      maxMetadataMeetings: 15,
-      maxNoteChars: 450
+      maxMetadataMeetings: 8,
+      maxNoteChars: 300,
+      maxNotesCount: 8,
+      maxHistoryItems: 6
+    });
+
+    const groqBuilt = this._buildSecondBrainPrompt({
+      question,
+      rankedMeetings,
+      notesList,
+      history,
+      financeBrief,
+      persona,
+      maxTotalTranscriptChars: 6500,
+      maxTotalMaterialsChars: 12500,
+      maxMeetingsWithTranscript: 6,
+      maxMetadataMeetings: 6,
+      maxNoteChars: 150,
+      maxNotesCount: 4,
+      maxHistoryItems: 4
     });
 
     const localFallback = this._buildLocalTranscriptFallback(question, rankedMeetings);
@@ -4059,6 +4273,7 @@ ESTÁNDAR OBLIGATORIO DE EXCELENCIA (PRIMER NIVEL MUNDIAL):
       localFallback,
       compactBuilt.prompt,
       {
+        ultraCompactPrompt: groqBuilt.prompt,
         useGoogleSearch: true,
         preferWebSearch: true,
         webSearchQuery: question,
@@ -4207,6 +4422,7 @@ INSTRUCCIONES:
 
   async _runLongContextQuery(prompt, fallbackSummary = '', compactPrompt = null, options = {}) {
     const {
+      ultraCompactPrompt = null,
       useGoogleSearch = false,
       preferWebSearch = false,
       webSearchQuery = '',
@@ -4217,8 +4433,18 @@ INSTRUCCIONES:
     } = options;
     const startedAt = Date.now();
     const getRemainingMs = () => timeBudgetMs - (Date.now() - startedAt);
-    let groqOrSmallPrompt = compactPrompt || prompt;
+    const groqOrSmallPrompt = compactPrompt || prompt;
     let fallbackWebCache = null;
+
+    const buildGroqSafePrompt = (basePrompt, extraWebText = '') => {
+      const sourceText = String(ultraCompactPrompt || basePrompt || '');
+      const cleanExtra = extraWebText ? String(extraWebText).slice(0, 2000) : '';
+      const combined = cleanExtra && (sourceText.length + cleanExtra.length <= 24500)
+        ? `${sourceText}${cleanExtra}`
+        : sourceText;
+      if (combined.length <= 24500) return combined;
+      return `${combined.slice(0, 19000)}\n...\n${combined.slice(-5000)}`;
+    };
 
     const mergeSources = (extraSources = []) => {
       const seen = new Set();
@@ -4244,17 +4470,26 @@ INSTRUCCIONES:
       });
     }
 
-    // Si requiere búsqueda web en tiempo real o contexto masivo (>36K chars), priorizar primero los modelos Gemini 1M activos
+    const hasNonGemini = basePool.some(m => m.provider !== 'gemini');
+    const geminiOnly = basePool.filter(m => m.provider === 'gemini');
+    const nonGeminiOnly = basePool.filter(m => m.provider !== 'gemini');
+    const cappedGemini = hasNonGemini ? geminiOnly.slice(0, 2) : geminiOnly;
+
+    // Priorizar máximo 2 modelos Gemini al inicio si usa Google Search o contexto >36K, reservando siempre ventana para Groq/OpenRouter/Cerebras
     const orderedPool = (preferWebSearch || (useGoogleSearch && prompt.length > 36000))
-      ? [
-          ...basePool.filter(m => m.provider === 'gemini'),
-          ...basePool.filter(m => m.provider !== 'gemini')
-        ]
-      : basePool;
+      ? [...cappedGemini, ...nonGeminiOnly]
+      : (() => {
+          let gCount = 0;
+          return basePool.filter(m => {
+            if (m.provider !== 'gemini') return true;
+            gCount += 1;
+            return !hasNonGemini || gCount <= 2;
+          });
+        })();
 
     let geminiSearchCount = 0;
     const models = orderedPool.map(m => {
-      const allowSearch = Boolean(useGoogleSearch && m.provider === 'gemini' && geminiSearchCount < 3);
+      const allowSearch = Boolean(useGoogleSearch && m.provider === 'gemini' && geminiSearchCount < 1);
       if (allowSearch) geminiSearchCount++;
       return {
         provider: m.provider,
@@ -4282,38 +4517,41 @@ INSTRUCCIONES:
         fallbackWebCache = { contextText: '', sources: preloadedWebSources };
         return fallbackWebCache;
       }
-      if (!useGoogleSearch || !webSearchQuery || getRemainingMs() < 8000) {
+      if (!useGoogleSearch || !webSearchQuery || getRemainingMs() < 10000) {
         fallbackWebCache = { contextText: '', sources: [] };
         return fallbackWebCache;
       }
-      if (researchContextBrief && getRemainingMs() >= 10000) {
+      if (researchContextBrief && getRemainingMs() >= 14500) {
         const dossier = await this._buildContextualResearchDossier({
           question: webSearchQuery,
           contextBrief: researchContextBrief,
-          timeBudgetMs: Math.min(5200, getRemainingMs() - 5500)
+          timeBudgetMs: Math.min(3200, getRemainingMs() - 10500)
         });
         fallbackWebCache = {
           contextText: dossier.dossierBlock || '',
           sources: dossier.webSources || []
         };
       } else {
-        fallbackWebCache = await this._searchWebReal(webSearchQuery, 3000);
-      }
-      if (fallbackWebCache.contextText) {
-        groqOrSmallPrompt = `${groqOrSmallPrompt}${fallbackWebCache.contextText}`;
+        fallbackWebCache = await this._searchWebReal(webSearchQuery, Math.min(2200, Math.max(1200, getRemainingMs() - 7500)));
       }
       return fallbackWebCache;
     };
+
+    const geminiReserveMs = hasNonGemini ? 15000 : 1500;
 
     for (const item of models) {
       const remainingMs = getRemainingMs();
       if (remainingMs < 3500) break;
 
       const { provider, model, name, allowSearch } = item;
+      if (provider === 'gemini' && hasNonGemini && remainingMs <= geminiReserveMs) {
+        continue;
+      }
+
       const callStart = Date.now();
       try {
         if (provider === 'gemini' && config.GEMINI_API_KEY) {
-          const geminiTimeout = Math.min(24000, Math.max(6000, remainingMs - 1500));
+          const geminiTimeout = Math.min(14500, Math.max(5500, remainingMs - geminiReserveMs));
           try {
             const res = await this.callGeminiText(prompt, '', model, {
               useGoogleSearch: Boolean(allowSearch),
@@ -4331,13 +4569,13 @@ INSTRUCCIONES:
               });
             }
           } catch (gErr) {
-            // Reintentar sin google_search SOLO si el error es incompatibilidad de la herramienta (NO en 429/cuota/timeout)
+            // Reintentar sin google_search SOLO si el error es incompatibilidad de la herramienta y queda margen sobre la reserva
             const remAfter = getRemainingMs();
-            if (allowSearch && isToolUnsupportedErr(gErr.message) && remAfter >= 6000) {
+            if (allowSearch && isToolUnsupportedErr(gErr.message) && (remAfter - geminiReserveMs) >= 4500) {
               console.warn(`[LongContext AI] Reintentando ${name} sin google_search:`, gErr.message);
               const resPlain = await this.callGeminiText(prompt, '', model, {
                 useGoogleSearch: false,
-                timeoutMs: Math.min(18000, remAfter - 1000),
+                timeoutMs: Math.min(12000, Math.max(4500, remAfter - geminiReserveMs)),
                 returnMeta: true
               });
               if (resPlain?.text) {
@@ -4356,9 +4594,10 @@ INSTRUCCIONES:
           }
         } else if (provider === 'groq' && config.GROQ_API_KEY) {
           const web = await getWebSupplement();
+          const groqPrompt = buildGroqSafePrompt(groqOrSmallPrompt, web.contextText);
           const groqTimeout = Math.min(16000, Math.max(5000, getRemainingMs() - 1000));
           const ans = await this.callGroq(
-            groqOrSmallPrompt,
+            groqPrompt,
             'Eres un asistente ejecutivo y técnico de primer nivel mundial. Analiza las transcripciones con máximo rigor, jamás inventes citas, y usa el dossier web para dar siempre la mejor respuesta fundamentada.',
             model,
             groqTimeout
@@ -4375,9 +4614,12 @@ INSTRUCCIONES:
           }
         } else if (provider === 'cerebras' && config.CEREBRAS_API_KEY) {
           const web = await getWebSupplement();
+          const nonGroqPrompt = web.contextText && ((groqOrSmallPrompt.length + web.contextText.length) <= 60000)
+            ? `${groqOrSmallPrompt}${web.contextText}`
+            : groqOrSmallPrompt.slice(0, 60000);
           const cerTimeout = Math.min(14000, Math.max(5000, getRemainingMs() - 1000));
           const ans = await this.callCerebras(
-            groqOrSmallPrompt,
+            nonGroqPrompt,
             'Eres un asistente ejecutivo y técnico de primer nivel mundial. Analiza las transcripciones con máximo rigor, jamás inventes citas, y usa el dossier web para dar siempre la mejor respuesta fundamentada.',
             model,
             cerTimeout
@@ -4394,9 +4636,12 @@ INSTRUCCIONES:
           }
         } else if (provider === 'openrouter' && config.OPENROUTER_API_KEY) {
           const web = await getWebSupplement();
+          const nonGroqPrompt = web.contextText && ((groqOrSmallPrompt.length + web.contextText.length) <= 60000)
+            ? `${groqOrSmallPrompt}${web.contextText}`
+            : groqOrSmallPrompt.slice(0, 60000);
           const orTimeout = Math.min(16000, Math.max(5000, getRemainingMs() - 1000));
           const ans = await this.callOpenRouter(
-            groqOrSmallPrompt,
+            nonGroqPrompt,
             'Eres un asistente ejecutivo y técnico de primer nivel mundial. Analiza las transcripciones con máximo rigor, jamás inventes citas, y usa el dossier web para dar siempre la mejor respuesta fundamentada.',
             model,
             orTimeout
@@ -4972,7 +5217,7 @@ REGLAS CRÍTICAS DE EXCELENCIA:
       temperature: 0.2
     };
     if (/qwen3\.8-27b/i.test(targetModel)) {
-      reqBody.max_tokens = 1800;
+      reqBody.max_tokens = 3500;
     }
 
     try {
