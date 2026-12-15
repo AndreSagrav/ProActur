@@ -1092,6 +1092,51 @@ router.post('/meetings/:id/reaudit', async (req, res) => {
   }
 });
 
+// Iniciar subida resumable directa para PDFs/videos grandes (hasta 55 MB sin límite 4.5MB de Vercel)
+router.post('/meetings/:id/materials/upload-start', async (req, res) => {
+  try {
+    const meeting = await storageService.getMeetingById(req.params.id);
+    if (!meeting) {
+      return res.status(404).json({ error: 'Reunión no encontrada' });
+    }
+    const { fileName, mimeType, sizeBytes } = req.body || {};
+    const { uploadUrl } = await aiService.initGeminiResumableUpload({
+      fileName: fileName || 'material',
+      mimeType: mimeType || 'application/pdf',
+      sizeBytes: Number(sizeBytes) || 0
+    });
+    res.json({ success: true, uploadUrl });
+  } catch (err) {
+    console.error('[Material Upload Start Error]:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Subir bloque (<=3 MB) hacia sesión resumable de Gemini Files API
+router.post('/meetings/:id/materials/upload-chunk', upload.single('chunk'), async (req, res) => {
+  try {
+    const chunkBuffer = req.file?.buffer;
+    const uploadUrl = req.body?.uploadUrl;
+    const offset = Number(req.body?.offset) || 0;
+    const isFinal = req.body?.isFinal === 'true' || req.body?.isFinal === true;
+
+    if (!chunkBuffer || !uploadUrl) {
+      return res.status(400).json({ error: 'Se requiere chunk y uploadUrl.' });
+    }
+
+    const result = await aiService.uploadGeminiResumableChunk({
+      uploadUrl,
+      chunkBuffer,
+      offset,
+      isFinal
+    });
+    res.json(result);
+  } catch (err) {
+    console.error('[Material Upload Chunk Error]:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // Adjuntar y analizar visualmente PDF, imagen, documento, enlace web o video de YouTube como material de apoyo
 router.post('/meetings/:id/materials', upload.single('file'), async (req, res) => {
   try {
@@ -1101,21 +1146,32 @@ router.post('/meetings/:id/materials', upload.single('file'), async (req, res) =
     }
 
     const rawUrl = req.body?.url ? String(req.body.url).trim() : '';
+    const geminiFileUri = req.body?.geminiFileUri ? String(req.body.geminiFileUri).trim() : '';
+    const geminiFileName = req.body?.geminiFileName ? String(req.body.geminiFileName).trim() : '';
     const fileBuffer = req.file?.buffer || null;
-    if (!fileBuffer && !rawUrl) {
-      return res.status(400).json({ error: 'Adjunta un archivo (PDF, imagen, texto) o envía un enlace / video de YouTube.' });
+    if (!fileBuffer && !rawUrl && !geminiFileUri) {
+      return res.status(400).json({ error: 'Adjunta un archivo (PDF, video, imagen, texto) o envía un enlace / video de YouTube.' });
     }
+
+    const rawT = String(meeting.transcript || '').trim();
+    const transcriptSample = rawT.length > 3600
+      ? `${rawT.slice(0, 1200)}\n...\n${rawT.slice(Math.floor(rawT.length / 2) - 600, Math.floor(rawT.length / 2) + 600)}\n...\n${rawT.slice(-1200)}`
+      : rawT;
 
     const material = await aiService.analyzeSupportMaterial({
       fileBuffer,
-      mimeType: req.file?.mimetype || null,
-      fileName: req.file?.originalname || req.body?.title || null,
+      mimeType: req.file?.mimetype || req.body?.mimeType || null,
+      fileName: req.file?.originalname || req.body?.fileName || req.body?.title || null,
       url: rawUrl || null,
       userNote: req.body?.note || '',
+      geminiFileUri: geminiFileUri || null,
+      geminiFileName: geminiFileName || null,
+      sizeBytes: Number(req.body?.sizeBytes) || 0,
       meetingContext: {
         title: meeting.title,
         summary: meeting.summary,
-        keyTopics: meeting.keyTopics
+        keyTopics: meeting.keyTopics,
+        transcriptSample
       }
     });
 

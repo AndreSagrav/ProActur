@@ -2151,6 +2151,112 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown):
     }).catch(() => {});
   }
 
+  async initGeminiResumableUpload({ fileName = 'material', mimeType = 'application/pdf', sizeBytes = 0 } = {}) {
+    const key = config.GEMINI_API_KEY;
+    if (!key) throw new Error('GEMINI_API_KEY no configurada para subir archivos.');
+    const size = Number(sizeBytes) || 0;
+    if (size <= 0 || size > 55 * 1024 * 1024) {
+      throw new Error('El tamaño del archivo debe ser mayor a 0 y máximo 55 MB.');
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
+    try {
+      const res = await fetch('https://generativelanguage.googleapis.com/upload/v1beta/files', {
+        method: 'POST',
+        headers: {
+          'x-goog-api-key': key,
+          'X-Goog-Upload-Protocol': 'resumable',
+          'X-Goog-Upload-Command': 'start',
+          'X-Goog-Upload-Header-Content-Length': String(size),
+          'X-Goog-Upload-Header-Content-Type': mimeType || 'application/pdf',
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          file: { display_name: String(fileName || 'material').slice(0, 120) }
+        }),
+        signal: controller.signal
+      });
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        throw new Error(`No se pudo iniciar subida a Gemini (${res.status}): ${errText.slice(0, 160)}`);
+      }
+      const uploadUrl = res.headers.get('x-goog-upload-url');
+      if (!uploadUrl) {
+        throw new Error('Gemini no devolvió URL de subida resumable.');
+      }
+      return { uploadUrl };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async uploadGeminiResumableChunk({ uploadUrl, chunkBuffer, offset = 0, isFinal = false } = {}) {
+    if (typeof uploadUrl !== 'string' || !uploadUrl.startsWith('https://generativelanguage.googleapis.com/upload/v1beta/files')) {
+      throw new Error('URL de subida resumable inválida.');
+    }
+    if (!chunkBuffer || !chunkBuffer.length) {
+      throw new Error('Fragmento de archivo vacío.');
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 25000);
+    try {
+      const res = await fetch(uploadUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Length': String(chunkBuffer.length),
+          'X-Goog-Upload-Offset': String(Number(offset) || 0),
+          'X-Goog-Upload-Command': isFinal ? 'upload, finalize' : 'upload'
+        },
+        body: chunkBuffer,
+        signal: controller.signal
+      });
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        throw new Error(`Error subiendo bloque (${res.status}): ${errText.slice(0, 160)}`);
+      }
+      if (!isFinal) {
+        return { ok: true, nextOffset: (Number(offset) || 0) + chunkBuffer.length };
+      }
+      const payload = await res.json().catch(() => ({}));
+      return { ok: true, file: payload?.file || payload };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async waitForGeminiFileActive(fileName, timeoutMs = 18000) {
+    const key = config.GEMINI_API_KEY;
+    if (!key || !fileName) return null;
+    const startedAt = Date.now();
+    let fileObj = null;
+
+    while ((Date.now() - startedAt) < timeoutMs) {
+      const c = new AbortController();
+      const t = setTimeout(() => c.abort(), 4500);
+      try {
+        const stRes = await fetch(`https://generativelanguage.googleapis.com/v1beta/${fileName}`, {
+          headers: { 'x-goog-api-key': key },
+          signal: c.signal
+        });
+        if (stRes.ok) {
+          fileObj = await stRes.json().catch(() => null);
+          if (!fileObj || fileObj.state === 'ACTIVE') return fileObj;
+          if (fileObj.state === 'FAILED') {
+            throw new Error('Gemini no pudo procesar este archivo.');
+          }
+        }
+      } catch (err) {
+        if (err?.message?.includes('Gemini no pudo procesar')) throw err;
+      } finally {
+        clearTimeout(t);
+      }
+      await new Promise(r => setTimeout(r, 1500));
+    }
+    return fileObj;
+  }
+
   async _fetchYoutubeMetadataAndCaptions(videoId, canonicalYtUrl) {
     let title = '';
     let author = '';
@@ -2165,7 +2271,7 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown):
       return fetch(url, { ...opts, signal: c.signal }).finally(() => clearTimeout(t));
     };
 
-    const innerTubePromise = fetchWithAbort(
+    const innerTubeAndroidPromise = fetchWithAbort(
       'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
       {
         method: 'POST',
@@ -2185,24 +2291,47 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown):
       4500
     ).then(r => (r.ok ? r.json() : null)).catch(() => null);
 
+    const innerTubeIosPromise = fetchWithAbort(
+      'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          videoId,
+          context: {
+            client: {
+              clientName: 'IOS',
+              clientVersion: '20.10.4',
+              hl: 'es',
+              gl: 'CR'
+            }
+          }
+        })
+      },
+      4500
+    ).then(r => (r.ok ? r.json() : null)).catch(() => null);
+
     const oembedPromise = fetchWithAbort(
       `https://www.youtube.com/oembed?url=${encodeURIComponent(canonicalYtUrl)}&format=json`,
       {},
       3500
     ).then(r => (r.ok ? r.json() : null)).catch(() => null);
 
-    const [itRes, oeRes] = await Promise.allSettled([innerTubePromise, oembedPromise]);
-    const it = itRes.status === 'fulfilled' ? itRes.value : null;
+    const [itAndRes, itIosRes, oeRes] = await Promise.allSettled([innerTubeAndroidPromise, innerTubeIosPromise, oembedPromise]);
+    const itAnd = itAndRes.status === 'fulfilled' ? itAndRes.value : null;
+    const itIos = itIosRes.status === 'fulfilled' ? itIosRes.value : null;
     const oe = oeRes.status === 'fulfilled' ? oeRes.value : null;
 
-    if (it?.videoDetails) {
-      if (it.videoDetails.title) title = String(it.videoDetails.title).trim();
-      if (it.videoDetails.author) author = String(it.videoDetails.author).trim();
-      if (it.videoDetails.lengthSeconds) lengthSeconds = Number(it.videoDetails.lengthSeconds) || 0;
-      if (it.videoDetails.shortDescription) description = String(it.videoDetails.shortDescription).trim();
-    }
-    if (Array.isArray(it?.captions?.playerCaptionsTracklistRenderer?.captionTracks)) {
-      captionTracks = it.captions.playerCaptionsTracklistRenderer.captionTracks;
+    for (const it of [itIos, itAnd]) {
+      if (it?.videoDetails) {
+        if (!title && it.videoDetails.title) title = String(it.videoDetails.title).trim();
+        if (!author && it.videoDetails.author) author = String(it.videoDetails.author).trim();
+        if (!lengthSeconds && it.videoDetails.lengthSeconds) lengthSeconds = Number(it.videoDetails.lengthSeconds) || 0;
+        if (!description && it.videoDetails.shortDescription) description = String(it.videoDetails.shortDescription).trim();
+      }
+      if (captionTracks.length === 0 && Array.isArray(it?.captions?.playerCaptionsTracklistRenderer?.captionTracks)) {
+        captionTracks = it.captions.playerCaptionsTracklistRenderer.captionTracks;
+      }
     }
 
     if (!title && oe?.title) title = String(oe.title).trim();
@@ -2264,33 +2393,123 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown):
     return { title, author, lengthSeconds, description, captionText };
   }
 
+  _computeMaterialRecordingMatch(materialObj = {}, meetingContext = {}) {
+    const recParts = [
+      meetingContext?.title && !this.isGenericTitle(meetingContext.title) ? meetingContext.title : '',
+      meetingContext?.summary || '',
+      Array.isArray(meetingContext?.keyTopics) ? meetingContext.keyTopics.join(' ') : '',
+      meetingContext?.transcriptSample || ''
+    ].filter(Boolean);
+    const recText = recParts.join(' ').trim();
+
+    if (recText.length < 40) {
+      return {
+        status: 'sin_grabacion',
+        score: 0,
+        reason: 'La sesión aún no tiene grabación o transcripción suficiente para comparar automáticamente.',
+        matchedTopics: [],
+        missingOrMismatch: ''
+      };
+    }
+
+    const matParts = [
+      materialObj?.title || '',
+      materialObj?.summary || '',
+      Array.isArray(materialObj?.visualInsights) ? materialObj.visualInsights.join(' ') : '',
+      String(materialObj?.extractedContent || '').slice(0, 18000),
+      String(materialObj?.transcript || '').slice(0, 18000)
+    ].filter(Boolean);
+    const matText = matParts.join(' ').trim();
+
+    if (matText.length < 25) {
+      return {
+        status: 'no_coincide',
+        score: 0,
+        reason: 'No se pudo extraer contenido suficiente del material para validar coincidencia con la grabación.',
+        matchedTopics: [],
+        missingOrMismatch: 'Contenido del material vacío o ilegible.'
+      };
+    }
+
+    const recTokens = this.extractSignificantTokens(recText);
+    const matTokens = this.extractSignificantTokens(matText);
+    const matches = [];
+    for (const tok of recTokens) {
+      if (tok.length >= 3 && matTokens.has(tok)) matches.push(tok);
+    }
+
+    const denom = Math.max(8, Math.min(recTokens.size, 60));
+    const rawScore = Math.round((matches.length / denom) * 100);
+    const score = Math.max(0, Math.min(100, rawScore));
+
+    let status = 'no_coincide';
+    if (score >= 45 || matches.length >= 6) {
+      status = 'coincide';
+    } else if (score >= 20 || matches.length >= 2) {
+      status = 'parcial';
+    }
+
+    const topMatched = matches.slice(0, 6);
+    const reason = status === 'coincide'
+      ? `Coincidencia temática alta detectada por términos clave (${matches.length} términos compartidos con la grabación).`
+      : status === 'parcial'
+        ? `Coincidencia parcial con la grabación (${matches.length} términos compartidos); puede cubrir solo una parte o tema adyacente.`
+        : `Baja o nula coincidencia temática entre el material y lo grabado en esta sesión (${matches.length} términos en común).`;
+
+    return {
+      status,
+      score,
+      reason,
+      matchedTopics: topMatched,
+      missingOrMismatch: status === 'no_coincide'
+        ? 'El vocabulario y tema principal del material difieren de la grabación actual.'
+        : ''
+    };
+  }
+
   /**
    * ANALIZADOR MULTIMODAL DE MATERIAL DE APOYO VISUAL:
    * - PDFs / Presentaciones e Imágenes: Gemini inspecciona diapositivas, diagramas, topologías, tablas y comandos CLI.
    * - Enlaces de YouTube: Gemini mira el video directamente (fileData fileUri) o extrae subtítulos + metadatos como respaldo.
    * - Enlaces Web o PDFs remotos (ej. Google Drive): descarga/inspecciona automáticamente sin inventar contenido.
    */
-  async analyzeSupportMaterial({ fileBuffer = null, mimeType = null, fileName = null, url = null, userNote = '', meetingContext = {} } = {}) {
+  async analyzeSupportMaterial({ fileBuffer = null, mimeType = null, fileName = null, url = null, userNote = '', meetingContext = {}, geminiFileUri = null, geminiFileName = null, sizeBytes = 0 } = {}) {
     const cleanUrl = url ? String(url).trim() : '';
-    if (!fileBuffer && !cleanUrl) {
-      throw new Error('Debes adjuntar un archivo (PDF, imagen o texto) o pegar un enlace web / YouTube.');
+    const cleanGeminiUri = geminiFileUri ? String(geminiFileUri).trim() : '';
+    if (!fileBuffer && !cleanUrl && !cleanGeminiUri) {
+      throw new Error('Debes adjuntar un archivo (PDF, video, imagen o texto) o pegar un enlace web / YouTube.');
     }
+
+    const keyTopicsStr = Array.isArray(meetingContext?.keyTopics) && meetingContext.keyTopics.length > 0
+      ? meetingContext.keyTopics.slice(0, 12).join(', ')
+      : '';
+    const sampleStr = meetingContext?.transcriptSample
+      ? String(meetingContext.transcriptSample).trim().slice(0, 2600)
+      : '';
 
     const sessionCtxHint = [
       meetingContext?.title ? `Sesión: "${meetingContext.title}"` : '',
-      meetingContext?.summary ? `Resumen: ${String(meetingContext.summary).slice(0, 350)}` : '',
+      meetingContext?.summary ? `Resumen: ${String(meetingContext.summary).slice(0, 400)}` : '',
+      keyTopicsStr ? `Temas clave: ${keyTopicsStr}` : '',
+      sampleStr ? `Muestra de transcripción grabada:\n${sampleStr}` : '',
       userNote ? `Nota del usuario: ${userNote}` : ''
     ].filter(Boolean).join('\n');
 
     const buildVisualPrompt = (sourceDesc) => `Eres un Analista Técnico Multimodal de Élite en ProActur AI.
 Analiza VISUAL y TEXTUALMENTE el siguiente material de apoyo (${sourceDesc}) adjunto a una capacitación/sesión.
-${sessionCtxHint ? `\nCONTEXTO DE LA SESIÓN:\n${sessionCtxHint}\n` : ''}
+${sessionCtxHint ? `\nCONTEXTO Y GRABACIÓN DE LA SESIÓN:\n${sessionCtxHint}\n` : ''}
 EXTRAE CON FIDELIDAD ABSOLUTA EN ESPAÑOL:
 1. "title": Título claro y descriptivo del material o presentación.
 2. "summary": Síntesis ejecutiva clara (2 a 4 oraciones) de lo que enseña o muestra el material.
 3. "visualInsights": Arreglo (máx 10 ítems) describiendo diagramas de arquitectura, flujos de red/señalización, topologías, diapositivas clave, capturas, pantallas o tablas visuales mostradas.
 4. "extractedContent": Texto estructurado detallado con TODOS los comandos CLI, parámetros técnicos, umbrales numéricos, protocolos, modelos de equipos, tablas y pasos clave visibles en las láminas/video/documento. NO resumas en exceso ni omitas datos técnicos críticos; cero invenciones.
 5. "transcript": Transcripción fiel y detallada de lo explicado/hablado en el video en su idioma original (si es video y no hay subtítulos adjuntos; en PDF/imagen dejar cadena vacía "").
+6. "recordingMatch": Compara objetivamente este material contra la "Muestra de transcripción grabada" y temas de la sesión. Devuelve un objeto evaluando si corresponden al mismo tema/capacitación:
+   - "status": "coincide" | "parcial" | "no_coincide" | "sin_grabacion" (usa "sin_grabacion" solo si no hay muestra de transcripción ni resumen de sesión).
+   - "score": entero de 0 a 100 indicando grado de coincidencia temática/técnica.
+   - "reason": 1 o 2 oraciones claras explicando por qué coincide o por qué no coincide con la grabación.
+   - "matchedTopics": arreglo de hasta 5 temas o términos que sí coinciden entre ambos.
+   - "missingOrMismatch": si status es "parcial" o "no_coincide", describe qué diferencia hay o qué tema diferente trata el material; si coincide, cadena vacía "".
 
 Devuelve ÚNICAMENTE JSON válido (sin markdown):
 {
@@ -2298,7 +2517,14 @@ Devuelve ÚNICAMENTE JSON válido (sin markdown):
   "summary": "Resumen breve y preciso",
   "visualInsights": ["Diagrama/Diapositiva 1: ..."],
   "extractedContent": "Contenido técnico completo, comandos y parámetros extraídos",
-  "transcript": "Transcripción hablada del video si aplica, o vacío"
+  "transcript": "Transcripción hablada del video si aplica, o vacío",
+  "recordingMatch": {
+    "status": "coincide",
+    "score": 90,
+    "reason": "Explicación breve de la coincidencia o discrepancia",
+    "matchedTopics": ["Tema compartido 1"],
+    "missingOrMismatch": ""
+  }
 }`;
 
     let kind = 'link';
@@ -2312,7 +2538,7 @@ Devuelve ÚNICAMENTE JSON válido (sin markdown):
     let fullTranscript = '';
 
     const totalStart = Date.now();
-    const TOTAL_BUDGET_MS = 48000;
+    const TOTAL_BUDGET_MS = 52000;
     const getRemMs = () => TOTAL_BUDGET_MS - (Date.now() - totalStart);
 
     const analyzeVisualBinary = async (buf, safeMime, label) => {
@@ -2413,7 +2639,35 @@ Devuelve ÚNICAMENTE JSON válido (sin markdown):
       };
     };
 
-    if (fileBuffer && fileBuffer.length > 0) {
+    if (cleanGeminiUri) {
+      const lowerName = String(fileName || '').toLowerCase();
+      const isVid = (mimeType && mimeType.startsWith('video/')) || /\.(mp4|webm|mov|m4v|mkv)$/i.test(lowerName);
+      const isImg = !isVid && ((mimeType && mimeType.startsWith('image/')) || /\.(png|jpe?g|webp|gif)$/i.test(lowerName));
+      kind = isVid ? 'video' : (isImg ? 'image' : 'pdf');
+      finalMime = mimeType || (isVid ? 'video/mp4' : (isImg ? 'image/png' : 'application/pdf'));
+      finalSize = Number(sizeBytes) || 0;
+
+      try {
+        if (geminiFileName) {
+          await this.waitForGeminiFileActive(geminiFileName, Math.min(16000, Math.max(4000, getRemMs() - 18000)));
+        }
+        const prompt = buildVisualPrompt(`${finalMime}, "${finalTitle}"`);
+        const geminiBudget = Math.max(15000, getRemMs() - 1500);
+        const res = await this._callGeminiMultimodalJson(
+          [{ text: prompt }, { fileData: { mimeType: finalMime, fileUri: cleanGeminiUri } }],
+          geminiBudget,
+          { maxModels: 6, perModelTimeoutMs: Math.min(24000, geminiBudget) }
+        );
+        parsed = res?.parsed || null;
+        analyzedBy = res?.model ? `gemini:${res.model}` : null;
+        visualAnalyzed = Boolean(parsed);
+        if (isVid && typeof parsed?.transcript === 'string' && parsed.transcript.trim().length > 20) {
+          fullTranscript = parsed.transcript.trim();
+        }
+      } finally {
+        if (geminiFileName) this._deleteGeminiFile(geminiFileName);
+      }
+    } else if (fileBuffer && fileBuffer.length > 0) {
       const lowerName = String(fileName || '').toLowerCase();
       const isTextFile = (mimeType && (mimeType.startsWith('text/') || mimeType === 'application/json')) ||
         /\.(txt|md|csv|json|log)$/i.test(lowerName);
@@ -2449,30 +2703,32 @@ Devuelve ÚNICAMENTE JSON válido (sin markdown):
         if (ytMeta.title) finalTitle = ytMeta.title;
         if (ytMeta.captionText) fullTranscript = ytMeta.captionText;
 
-        // B. Visión nativa de Gemini sobre el video, reservando siempre >=15s para fallback si falla o supera presupuesto
+        // B. Visión nativa de Gemini sobre el video, reservando fallback rápido si todos los modelos Gemini fallan
         const ytPrompt = buildVisualPrompt(`Video de YouTube "${finalTitle}" (${canonicalYtUrl})`);
-        const visionBudget = Math.min(24000, Math.max(0, getRemMs() - 15000));
+        const visionBudget = Math.min(38000, Math.max(0, getRemMs() - 10000));
         let ytVisRes = null;
 
-        if (visionBudget >= 9000 && config.GEMINI_API_KEY) {
+        if (visionBudget >= 10000 && config.GEMINI_API_KEY) {
           const videoPart = { fileData: { fileUri: canonicalYtUrl } };
-          if (ytMeta.lengthSeconds > 600) {
-            videoPart.videoMetadata = { fps: ytMeta.lengthSeconds > 1800 ? 0.1 : 0.2 };
+          if (ytMeta.lengthSeconds > 1800) {
+            videoPart.videoMetadata = { fps: 0.05 };
+          } else if (ytMeta.lengthSeconds > 600) {
+            videoPart.videoMetadata = { fps: 0.1 };
           }
           try {
             ytVisRes = await this._callGeminiMultimodalJson(
               [{ text: ytPrompt }, videoPart],
               visionBudget,
-              { maxModels: 2, perModelTimeoutMs: Math.min(18000, visionBudget), strictMaxModels: true }
+              { maxModels: 4, perModelTimeoutMs: Math.min(20000, visionBudget), strictMaxModels: false }
             );
           } catch (vErr) {
             const msg = String(vErr?.message || '');
-            if (videoPart.videoMetadata && msg.includes('400') && getRemMs() >= 22000) {
+            if (videoPart.videoMetadata && msg.includes('400') && getRemMs() >= 18000) {
               try {
                 ytVisRes = await this._callGeminiMultimodalJson(
                   [{ text: ytPrompt }, { fileData: { fileUri: canonicalYtUrl } }],
-                  Math.min(14000, getRemMs() - 14000),
-                  { maxModels: 1, perModelTimeoutMs: 12000, strictMaxModels: true }
+                  Math.min(18000, getRemMs() - 9000),
+                  { maxModels: 2, perModelTimeoutMs: 14000, strictMaxModels: true }
                 );
               } catch (_) {}
             }
@@ -2596,19 +2852,40 @@ Devuelve ÚNICAMENTE JSON válido (sin markdown):
             fullTranscript = parsed.transcript.trim();
           }
         } else if (isRemotePdf || isRemoteImage) {
-          if (remoteBuf.length > 15 * 1024 * 1024) {
-            throw new Error('El PDF/imagen remoto supera los 15 MB permitidos para análisis directo.');
+          if (remoteBuf.length > 50 * 1024 * 1024) {
+            throw new Error('El PDF/imagen remoto supera los 50 MB permitidos para análisis directo.');
           }
           kind = isRemoteImage ? 'image' : 'pdf';
           finalMime = isRemotePdf ? 'application/pdf' : (cType.split(';')[0] || 'image/png');
           try {
             const urlPathName = decodeURIComponent(new URL(cleanUrl).pathname.split('/').pop() || '');
-            if (urlPathName && !/^uc$/i.test(urlPathName)) finalTitle = urlPathName;
+            if (urlPathName && !/^(?:uc|view|download)$/i.test(urlPathName) && finalTitle === cleanUrl) finalTitle = urlPathName;
           } catch (_) {}
-          const visRes = await analyzeVisualBinary(remoteBuf, finalMime, finalTitle);
-          parsed = visRes?.parsed || null;
-          analyzedBy = visRes?.provider ? `${visRes.provider}:${visRes.model}` : (visRes?.model || null);
-          visualAnalyzed = visRes?.visualAnalyzed !== false && Boolean(parsed);
+
+          if (remoteBuf.length <= 12 * 1024 * 1024) {
+            const visRes = await analyzeVisualBinary(remoteBuf, finalMime, finalTitle);
+            parsed = visRes?.parsed || null;
+            analyzedBy = visRes?.provider ? `${visRes.provider}:${visRes.model}` : (visRes?.model || null);
+            visualAnalyzed = visRes?.visualAnalyzed !== false && Boolean(parsed);
+          } else {
+            let uploadedPdf = null;
+            try {
+              const uploadBudget = Math.min(20000, Math.max(8000, getRemMs() - 14000));
+              uploadedPdf = await this._uploadBufferToGeminiFiles(remoteBuf, finalMime, finalTitle, uploadBudget);
+              const pdfPrompt = buildVisualPrompt(`${finalMime}, "${finalTitle}"`);
+              const geminiBudget = Math.max(10000, getRemMs() - 1500);
+              const pdfRes = await this._callGeminiMultimodalJson(
+                [{ text: pdfPrompt }, { fileData: { mimeType: uploadedPdf.mimeType || finalMime, fileUri: uploadedPdf.uri } }],
+                geminiBudget,
+                { maxModels: 5, perModelTimeoutMs: Math.min(20000, geminiBudget) }
+              );
+              parsed = pdfRes?.parsed || null;
+              analyzedBy = pdfRes?.model ? `gemini:${pdfRes.model}` : null;
+              visualAnalyzed = Boolean(parsed);
+            } finally {
+              if (uploadedPdf?.name) this._deleteGeminiFile(uploadedPdf.name);
+            }
+          }
         } else {
           kind = 'link';
           const htmlOrText = remoteBuf.toString('utf8');
@@ -2640,7 +2917,7 @@ Devuelve ÚNICAMENTE JSON válido (sin markdown):
     const cleanedTranscript = fullTranscript ? String(fullTranscript).trim().slice(0, 180000) : '';
     const transcriptWords = cleanedTranscript ? cleanedTranscript.split(/\s+/).filter(Boolean).length : 0;
 
-    return {
+    const baseMaterial = {
       id: `mat_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       kind,
       title: resolvedTitle,
@@ -2661,6 +2938,36 @@ Devuelve ÚNICAMENTE JSON válido (sin markdown):
         : rawFallbackText.slice(0, 120000),
       transcript: cleanedTranscript,
       transcriptWords
+    };
+
+    const lexicalMatch = this._computeMaterialRecordingMatch(baseMaterial, meetingContext);
+    const validStatuses = new Set(['coincide', 'parcial', 'no_coincide', 'sin_grabacion']);
+    const aiMatch = parsed?.recordingMatch;
+    let recordingMatch = lexicalMatch;
+
+    if (lexicalMatch.status !== 'sin_grabacion' && aiMatch && typeof aiMatch === 'object') {
+      const normalizedStatus = String(aiMatch.status || '').trim().toLowerCase();
+      if (validStatuses.has(normalizedStatus) && normalizedStatus !== 'sin_grabacion') {
+        const rawAiScore = Number(aiMatch.score);
+        recordingMatch = {
+          status: normalizedStatus,
+          score: Number.isFinite(rawAiScore) ? Math.max(0, Math.min(100, Math.round(rawAiScore))) : lexicalMatch.score,
+          reason: typeof aiMatch.reason === 'string' && aiMatch.reason.trim()
+            ? aiMatch.reason.trim().slice(0, 400)
+            : lexicalMatch.reason,
+          matchedTopics: Array.isArray(aiMatch.matchedTopics)
+            ? aiMatch.matchedTopics.filter(Boolean).map(t => String(t).trim()).slice(0, 6)
+            : lexicalMatch.matchedTopics,
+          missingOrMismatch: typeof aiMatch.missingOrMismatch === 'string'
+            ? aiMatch.missingOrMismatch.trim().slice(0, 350)
+            : lexicalMatch.missingOrMismatch
+        };
+      }
+    }
+
+    return {
+      ...baseMaterial,
+      recordingMatch
     };
   }
 

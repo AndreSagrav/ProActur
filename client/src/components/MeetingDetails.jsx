@@ -126,6 +126,7 @@ export default function MeetingDetails({ meeting, onUpdateMeeting, onReplaceMeet
     () => Boolean(detectSessionCategory(meeting).isLearning || (Array.isArray(meeting.supportMaterials) && meeting.supportMaterials.length > 0))
   );
   const [uploadingMaterial, setUploadingMaterial] = useState(false);
+  const [uploadProgressText, setUploadProgressText] = useState('');
   const [applyingTranscriptId, setApplyingTranscriptId] = useState(null);
   const [materialUrlInput, setMaterialUrlInput] = useState('');
   const [materialError, setMaterialError] = useState(null);
@@ -255,23 +256,95 @@ export default function MeetingDetails({ meeting, onUpdateMeeting, onReplaceMeet
     setMaterialError(null);
     try {
       for (const file of files) {
-        if (file.size > 4.2 * 1024 * 1024) {
-          throw new Error(`"${file.name}" supera 4.2 MB para carga directa. Súbelo a Google Drive público o pega el enlace abajo para analizarlo hasta 15 MB.`);
+        if (file.size > 50 * 1024 * 1024) {
+          throw new Error(`"${file.name}" supera el máximo de 50 MB permitido para carga directa.`);
         }
-        const formData = new FormData();
-        formData.append('file', file);
-        const res = await fetch(`${API}/api/meetings/${meeting.id}/materials`, {
-          method: 'POST',
-          body: formData
-        });
-        const data = await parseJsonSafe(res);
-        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-        if (data.meeting) onReplaceMeeting?.(data.meeting);
-        if (data.material?.id) setExpandedMaterialId(data.material.id);
+
+        const inferredMime = file.type || (file.name.toLowerCase().endsWith('.pdf')
+          ? 'application/pdf'
+          : (/\.(mp4|m4v|mov)$/i.test(file.name) ? 'video/mp4' : (/\.webm$/i.test(file.name) ? 'video/webm' : 'application/octet-stream')));
+
+        if (file.size <= 4 * 1024 * 1024) {
+          setUploadProgressText('Analizando visualmente...');
+          const formData = new FormData();
+          formData.append('file', file);
+          const res = await fetch(`${API}/api/meetings/${meeting.id}/materials`, {
+            method: 'POST',
+            body: formData
+          });
+          const data = await parseJsonSafe(res);
+          if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+          if (data.meeting) onReplaceMeeting?.(data.meeting);
+          if (data.material?.id) setExpandedMaterialId(data.material.id);
+        } else {
+          setUploadProgressText('Preparando subida grande...');
+          const startRes = await fetch(`${API}/api/meetings/${meeting.id}/materials/upload-start`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              fileName: file.name,
+              mimeType: inferredMime,
+              sizeBytes: file.size
+            })
+          });
+          const startData = await parseJsonSafe(startRes);
+          if (!startRes.ok || !startData.uploadUrl) {
+            throw new Error(startData.error || 'No se pudo iniciar la subida por bloques.');
+          }
+
+          const CHUNK_SIZE = 3 * 1024 * 1024;
+          const totalParts = Math.ceil(file.size / CHUNK_SIZE);
+          let uploadedFile = null;
+
+          for (let part = 0; part < totalParts; part++) {
+            const offset = part * CHUNK_SIZE;
+            const end = Math.min(file.size, offset + CHUNK_SIZE);
+            const isFinal = end >= file.size;
+            setUploadProgressText(`Subiendo ${part + 1}/${totalParts}...`);
+
+            const chunkForm = new FormData();
+            chunkForm.append('chunk', file.slice(offset, end), file.name);
+            chunkForm.append('uploadUrl', startData.uploadUrl);
+            chunkForm.append('offset', String(offset));
+            chunkForm.append('isFinal', String(isFinal));
+
+            const chunkRes = await fetch(`${API}/api/meetings/${meeting.id}/materials/upload-chunk`, {
+              method: 'POST',
+              body: chunkForm
+            });
+            const chunkData = await parseJsonSafe(chunkRes);
+            if (!chunkRes.ok) {
+              throw new Error(chunkData.error || `Error subiendo bloque ${part + 1}`);
+            }
+            if (isFinal) uploadedFile = chunkData.file;
+          }
+
+          if (!uploadedFile?.uri) {
+            throw new Error('No se recibió el identificador del archivo tras completar la subida.');
+          }
+
+          setUploadProgressText('Gemini leyendo PDF / video...');
+          const res = await fetch(`${API}/api/meetings/${meeting.id}/materials`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              geminiFileUri: uploadedFile.uri,
+              geminiFileName: uploadedFile.name,
+              fileName: file.name,
+              mimeType: inferredMime,
+              sizeBytes: file.size
+            })
+          });
+          const data = await parseJsonSafe(res);
+          if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+          if (data.meeting) onReplaceMeeting?.(data.meeting);
+          if (data.material?.id) setExpandedMaterialId(data.material.id);
+        }
       }
     } catch (err) {
       setMaterialError(err.message || 'No se pudo procesar el archivo adjunto.');
     } finally {
+      setUploadProgressText('');
       setUploadingMaterial(false);
     }
   };
@@ -757,7 +830,7 @@ export default function MeetingDetails({ meeting, onUpdateMeeting, onReplaceMeet
             <input
               ref={fileInputRef}
               type="file"
-              accept=".pdf,image/png,image/jpeg,image/webp,.txt,.md,.csv"
+              accept=".pdf,image/png,image/jpeg,image/webp,video/mp4,video/webm,.txt,.md,.csv"
               multiple
               onChange={handleMaterialFilesSelected}
               className="hidden"
@@ -769,7 +842,7 @@ export default function MeetingDetails({ meeting, onUpdateMeeting, onReplaceMeet
               className="flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold bg-amber-500/20 hover:bg-amber-500/30 disabled:opacity-60 text-amber-200 border border-amber-500/35 transition-all shrink-0"
             >
               {uploadingMaterial ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
-              <span>{uploadingMaterial ? 'Analizando visualmente...' : 'Subir PDF / Imagen'}</span>
+              <span>{uploadingMaterial ? (uploadProgressText || 'Analizando visualmente...') : 'Subir PDF / Video / Imagen'}</span>
             </button>
 
             <form onSubmit={handleAddMaterialUrl} className="flex-1 flex gap-2">
@@ -798,6 +871,18 @@ export default function MeetingDetails({ meeting, onUpdateMeeting, onReplaceMeet
                 const isExpanded = expandedMaterialId === mat.id;
                 const kindEmoji = (mat.kind === 'youtube' || mat.kind === 'video') ? '🎬' : mat.kind === 'image' ? '🖼️' : mat.kind === 'pdf' ? '📄' : '🔗';
                 const transcriptWordCount = mat.transcriptWords || (mat.transcript ? String(mat.transcript).trim().split(/\s+/).filter(Boolean).length : 0);
+                const match = mat.recordingMatch;
+                const matchStatus = match?.status || null;
+                const matchScore = Number.isFinite(Number(match?.score)) ? Number(match.score) : null;
+                const matchBadgeCfg = matchStatus === 'coincide'
+                  ? { label: `✅ Coincide con grabación${matchScore !== null ? ` (${matchScore}%)` : ''}`, cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40', boxCls: 'bg-emerald-950/30 border-emerald-500/30 text-emerald-200' }
+                  : matchStatus === 'parcial'
+                    ? { label: `⚠️ Coincidencia parcial${matchScore !== null ? ` (${matchScore}%)` : ''}`, cls: 'bg-amber-500/15 text-amber-300 border-amber-500/40', boxCls: 'bg-amber-950/30 border-amber-500/35 text-amber-200' }
+                    : matchStatus === 'no_coincide'
+                      ? { label: `❌ No coincide con grabación${matchScore !== null ? ` (${matchScore}%)` : ''}`, cls: 'bg-rose-500/15 text-rose-300 border-rose-500/40', boxCls: 'bg-rose-950/35 border-rose-500/40 text-rose-200' }
+                      : matchStatus === 'sin_grabacion'
+                        ? { label: 'ℹ️ Sin grabación para comparar', cls: 'bg-slate-800 text-slate-300 border-slate-700', boxCls: 'bg-slate-800/60 border-slate-700 text-slate-300' }
+                        : null;
                 return (
                   <div key={mat.id} className="bg-slate-900/80 border border-slate-800 rounded-xl p-3 space-y-2">
                     <div className="flex items-start justify-between gap-2">
@@ -812,6 +897,11 @@ export default function MeetingDetails({ meeting, onUpdateMeeting, onReplaceMeet
                           }`}>
                             {mat.visualAnalyzed ? '👁️ Visto visualmente por IA' : '✓ Indexado para IA'}
                           </span>
+                          {matchBadgeCfg && (
+                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${matchBadgeCfg.cls}`}>
+                              {matchBadgeCfg.label}
+                            </span>
+                          )}
                           {transcriptWordCount > 0 && (
                             <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
                               📝 {transcriptWordCount.toLocaleString()} pal.
@@ -821,6 +911,17 @@ export default function MeetingDetails({ meeting, onUpdateMeeting, onReplaceMeet
                             <span className="text-[10px] font-mono text-slate-500">{mat.analyzedBy}</span>
                           )}
                         </div>
+                        {matchBadgeCfg && (match?.reason || match?.missingOrMismatch || (Array.isArray(match?.matchedTopics) && match.matchedTopics.length > 0)) && (
+                          <div className={`mt-1 px-2.5 py-1.5 rounded-lg border text-[11px] leading-snug space-y-1 ${matchBadgeCfg.boxCls}`}>
+                            {match?.reason && <p>{match.reason}</p>}
+                            {match?.missingOrMismatch && (
+                              <p className="opacity-90"><span className="font-semibold">Diferencia detectada:</span> {match.missingOrMismatch}</p>
+                            )}
+                            {Array.isArray(match?.matchedTopics) && match.matchedTopics.length > 0 && (
+                              <p className="opacity-85"><span className="font-semibold">Temas en común:</span> {match.matchedTopics.join(', ')}</p>
+                            )}
+                          </div>
+                        )}
                         {mat.summary && (
                           <p className="text-xs text-slate-300 leading-relaxed">{mat.summary}</p>
                         )}
