@@ -601,6 +601,23 @@ class ModelRegistryService {
   }
 
   /**
+   * Bloquea permanentemente modelos obsoletos (Gemini 1.x / 2.x) y modelos pequeños débiles
+   * para análisis profundos, incluso si quedaron filas heredadas en Supabase.
+   */
+  isLegacyOrWeakModel(provider, model, role = '') {
+    const m = String(model || '').toLowerCase();
+    if (!m) return true;
+    if (provider === 'gemini') {
+      return /gemini-(?:1\.|2\.)|learnlm|1\.0|1\.5|2\.0|2\.5/.test(m);
+    }
+    if ((provider === 'groq' || provider === 'openrouter') && role === 'deep_analysis') {
+      if (m === 'openrouter/free') return false;
+      return /(?:llama-?3\.[12]-[138]b|llama3-8b|gemma2?-9b|(?<![0-9])[13789]b(?![0-9]))/.test(m);
+    }
+    return false;
+  }
+
+  /**
    * Devuelve la lista óptima de modelos vivos, ordenados para el rol solicitado.
    * Salta modelos deshabilitados o en cooldown en 0 ms.
    */
@@ -626,6 +643,7 @@ class ModelRegistryService {
       if (excludeSet.has(m.provider)) continue;
       if (onlySet && !onlySet.has(m.provider)) continue;
       if (m.status === 'disabled') continue;
+      if (this.isLegacyOrWeakModel(m.provider, m.model, role)) continue;
       if (requireAudio && !m.supports_audio) continue;
 
       const roles = Array.isArray(m.roles) ? m.roles : [];
@@ -736,8 +754,8 @@ class ModelRegistryService {
         continue;
       }
 
-      // Excluir modelos que no son chat/razonamiento (guard, tts, compound, embed, vision-only small)
-      if (/guard|tts|playai|orpheus|embed|moderation|safeguard|allam|distil|compound/i.test(idLower)) {
+      // Excluir modelos pequeños débiles o auxiliares (guard, tts, compound, embed, 8b/9b/3b/1b)
+      if (/guard|tts|playai|orpheus|embed|moderation|safeguard|allam|distil|compound|llama-?3\.[12]-[138]b|llama3-8b|gemma2?-9b|instant-8b/i.test(idLower)) {
         continue;
       }
 
@@ -745,8 +763,9 @@ class ModelRegistryService {
       if (ctx < 16000) continue;
 
       let baseScore = 80;
-      if (/120b|70b|72b|qwen3|gpt-oss-120b|deepseek/i.test(idLower)) baseScore = 92;
-      else if (/32b|27b|20b|scout|maverick/i.test(idLower)) baseScore = 86;
+      if (/120b|gpt-oss-120b|qwen3\.8|deepseek-r1|llama-4-maverick|kimi/i.test(idLower)) baseScore = 95;
+      else if (/70b|72b|qwen3|deepseek|llama-4/i.test(idLower)) baseScore = 92;
+      else if (/32b|27b|20b|scout/i.test(idLower)) baseScore = 86;
 
       discovered.push({
         id: `groq:${item.id}`,
@@ -780,21 +799,24 @@ class ModelRegistryService {
       if (!modelId) continue;
       const lower = modelId.toLowerCase();
 
-      // Descartar modelos no adecuados para texto/audio gratuito o deprecados
-      if (/embedding|imagen|veo|tts|aqa|robotics|computer-use|image-gen|audio-dialog|live|native-audio|1\.0|1\.5|2\.0-flash-exp|learnlm/i.test(lower)) {
+      // Bloquear modelos heredados 1.x / 2.x y modelos no aptos para texto/multimodal gratuito
+      if (/embedding|imagen|veo|tts|aqa|robotics|computer-use|image-gen|audio-dialog|live|native-audio|learnlm|gemini-(?:1\.|2\.)/i.test(lower)) {
         continue;
       }
-      // En free tier de Google AI Studio, priorizar Flash, Flash-Lite, Hydrogen, Neon y Gemma 4
-      const isFreeCandidate = /(?:gemini-(?:2\.5|3|4)|hydrogen|neon|flash|gemma-4)/i.test(lower);
+      // Priorizar únicamente generaciones modernas (3.x, 4.x, 5.x+, Hydrogen, Neon, Flash Latest, Gemma 4+)
+      const isFreeCandidate = /(?:gemini-(?:[3-9]|\d{2})|hydrogen|neon|gemini-flash-latest|gemini-flash-lite-latest|gemma-[4-9])/i.test(lower);
       if (!isFreeCandidate) continue;
 
       const isGemma = lower.includes('gemma');
       const ctx = Number(item.inputTokenLimit) || 131072;
       let baseScore = 82;
-      if (lower.includes('4-hydrogen') || lower.includes('4-neon') || lower.includes('4.0-flash')) baseScore = 96;
-      else if (lower.includes('3.8-flash') || lower.includes('3.6-flash') || lower.includes('2.5-flash')) baseScore = 92;
-      else if (lower.includes('3.5-flash') || lower.includes('3-flash')) baseScore = 88;
-      else if (lower.includes('flash-lite')) baseScore = 85;
+      if (/gemini-(?:[5-9]|\d{2})|ultra/i.test(lower)) baseScore = 99;
+      else if (/4-neon|4-pro|4\.5/i.test(lower)) baseScore = 98;
+      else if (/4-hydrogen|4\.0|4-flash/i.test(lower)) baseScore = 96;
+      else if (/3\.8|3\.9|3-pro/i.test(lower)) baseScore = 94;
+      else if (/3\.6|3\.7/i.test(lower)) baseScore = 92;
+      else if (/3\.5|3-flash/i.test(lower)) baseScore = 89;
+      else if (lower.includes('flash-lite')) baseScore = 84;
       else if (isGemma) baseScore = 82;
 
       discovered.push({
@@ -835,10 +857,11 @@ class ModelRegistryService {
       const ctx = Number(item.context_length) || 0;
       if (item.id !== 'openrouter/free' && ctx < 32000) continue;
       if (/embed|guard|vision-only|image|audio-only/i.test(item.id)) continue;
+      if (item.id !== 'openrouter/free' && /(?:llama-?3\.[12]-[138]b|gemma-?2|(?<![0-9])[13789]b(?![0-9]))/i.test(item.id)) continue;
 
-      let baseScore = 74;
-      if (item.id === 'openrouter/free') baseScore = 84;
-      else if (/deepseek|qwen|llama-3\.3|llama-4|nemotron|gpt-oss|gemini|claude|mistral-large/i.test(item.id)) baseScore = 81;
+      let baseScore = 82;
+      if (item.id === 'openrouter/free') baseScore = 86;
+      else if (/gemini-[3-9]|deepseek-r1|qwen3|gpt-oss-120b|llama-4|nemotron-3\.5|claude|kimi|glm-5|mistral-large/i.test(item.id)) baseScore = 90;
 
       candidates.push({
         id: `openrouter:${item.id}`,

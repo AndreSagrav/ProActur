@@ -1876,23 +1876,11 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown):
       maxCount: maxModels
     }).catch(() => []);
 
-    const fastFlashFirst = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash'];
-    const pool = [];
-    const seen = new Set();
+    const pool = [...(rankedGemini || [])];
+    const seen = new Set(pool.map(m => m?.model).filter(Boolean));
+    const fallbackList = this.getGeminiModels();
 
-    for (const fm of fastFlashFirst) {
-      if (!seen.has(fm)) {
-        seen.add(fm);
-        pool.push({ provider: 'gemini', model: fm, name: fm });
-      }
-    }
-    for (const rm of (rankedGemini || [])) {
-      if (rm?.model && !seen.has(rm.model)) {
-        seen.add(rm.model);
-        pool.push(rm);
-      }
-    }
-    for (const gm of this.getGeminiModels()) {
+    for (const gm of fallbackList) {
       if (gm && !seen.has(gm)) {
         seen.add(gm);
         pool.push({ provider: 'gemini', model: gm, name: gm });
@@ -1921,9 +1909,6 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown):
           responseMimeType: 'application/json',
           maxOutputTokens: 4096
         };
-        if (/^gemini-2\.5-flash$/i.test(modelName)) {
-          generationConfig.thinkingConfig = { thinkingBudget: 0 };
-        }
         const res = await fetch(endpoint, {
           method: 'POST',
           headers: {
@@ -2616,23 +2601,27 @@ Devuelve ÚNICAMENTE JSON válido (sin markdown):
 
       if (safeMime === 'application/pdf') {
         const extractedPdfText = this._extractPdfTextFallback(buf);
-        if (extractedPdfText.length >= 80 && getRemMs() >= 5500) {
-          const txtRes = await analyzeTextStructured(
-            extractedPdfText,
-            label,
-            false,
-            Math.min(10000, Math.max(4500, getRemMs() - 1500))
-          );
-          if (txtRes?.parsed || rawFallbackText) {
-            return {
-              parsed: txtRes?.parsed || null,
-              provider: null,
-              model: txtRes?.model || 'pdf-text-fallback',
-              visualAnalyzed: false
-            };
+        if (extractedPdfText.length >= 80) {
+          rawFallbackText = extractedPdfText.slice(0, 22000);
+          let txtRes = null;
+          if (getRemMs() >= 5500) {
+            try {
+              txtRes = await analyzeTextStructured(
+                extractedPdfText,
+                label,
+                false,
+                Math.min(10000, Math.max(4500, getRemMs() - 1500))
+              );
+            } catch (_) {}
           }
+          return {
+            parsed: txtRes?.parsed || null,
+            provider: null,
+            model: txtRes?.model || 'pdf-local-fallback',
+            visualAnalyzed: false
+          };
         }
-        throw new Error('Google Gemini está saturado temporalmente (503) para analizar este PDF. Intenta nuevamente en 10-20 segundos.');
+        throw geminiErr || new Error('Google Gemini está saturado temporalmente (503) para analizar este PDF. Intenta nuevamente en 10-20 segundos.');
       }
 
       throw geminiErr || new Error('Los proveedores de visión están saturados temporalmente (503). Intenta nuevamente en unos segundos.');
@@ -2694,18 +2683,24 @@ Devuelve ÚNICAMENTE JSON válido (sin markdown):
         if (geminiFileName) this._deleteGeminiFile(geminiFileName);
       }
 
-      if (!parsed && hasPdfFallback && getRemMs() >= 5500) {
-        const txtRes = await analyzeTextStructured(
-          String(fallbackText),
-          finalTitle,
-          false,
-          Math.min(10000, Math.max(4500, getRemMs() - 1500))
-        );
-        if (txtRes?.parsed || rawFallbackText) {
-          parsed = txtRes?.parsed || null;
-          analyzedBy = txtRes?.model || 'pdf-text-fallback';
-          visualAnalyzed = false;
+      if (!parsed && hasPdfFallback) {
+        rawFallbackText = String(fallbackText).slice(0, 22000);
+        if (getRemMs() >= 5500) {
+          try {
+            const txtRes = await analyzeTextStructured(
+              String(fallbackText),
+              finalTitle,
+              false,
+              Math.min(10000, Math.max(4500, getRemMs() - 1500))
+            );
+            if (txtRes?.parsed) {
+              parsed = txtRes.parsed;
+              analyzedBy = txtRes.model || 'pdf-text-fallback';
+              visualAnalyzed = false;
+            }
+          } catch (_) {}
         }
+        if (!analyzedBy) analyzedBy = 'pdf-local-fallback';
       }
 
       if (!parsed && !rawFallbackText) {
@@ -2756,18 +2751,24 @@ Devuelve ÚNICAMENTE JSON válido (sin markdown):
 
           if (!parsed && !isVideo && finalMime === 'application/pdf') {
             const extractedPdfText = this._extractPdfTextFallback(fileBuffer);
-            if (extractedPdfText.length >= 80 && getRemMs() >= 5500) {
-              const txtRes = await analyzeTextStructured(
-                extractedPdfText,
-                finalTitle,
-                false,
-                Math.min(10000, Math.max(4500, getRemMs() - 1500))
-              );
-              if (txtRes?.parsed || rawFallbackText) {
-                parsed = txtRes?.parsed || null;
-                analyzedBy = txtRes?.model || 'pdf-text-fallback';
-                visualAnalyzed = false;
+            if (extractedPdfText.length >= 80) {
+              rawFallbackText = extractedPdfText.slice(0, 22000);
+              if (getRemMs() >= 5500) {
+                try {
+                  const txtRes = await analyzeTextStructured(
+                    extractedPdfText,
+                    finalTitle,
+                    false,
+                    Math.min(10000, Math.max(4500, getRemMs() - 1500))
+                  );
+                  if (txtRes?.parsed) {
+                    parsed = txtRes.parsed;
+                    analyzedBy = txtRes.model || 'pdf-text-fallback';
+                    visualAnalyzed = false;
+                  }
+                } catch (_) {}
               }
+              if (!analyzedBy) analyzedBy = 'pdf-local-fallback';
             }
           }
 
