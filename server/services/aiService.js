@@ -2151,7 +2151,7 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown):
     }).catch(() => {});
   }
 
-  async initGeminiResumableUpload({ fileName = 'material', mimeType = 'application/pdf', sizeBytes = 0 } = {}) {
+  async initGeminiResumableUpload({ fileName = 'material', mimeType = 'application/pdf', sizeBytes = 0, origin = '' } = {}) {
     const key = config.GEMINI_API_KEY;
     if (!key) throw new Error('GEMINI_API_KEY no configurada para subir archivos.');
     const size = Number(sizeBytes) || 0;
@@ -2159,19 +2159,24 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown):
       throw new Error('El tamaño del archivo debe ser mayor a 0 y máximo 55 MB.');
     }
 
+    const headers = {
+      'x-goog-api-key': key,
+      'X-Goog-Upload-Protocol': 'resumable',
+      'X-Goog-Upload-Command': 'start',
+      'X-Goog-Upload-Header-Content-Length': String(size),
+      'X-Goog-Upload-Header-Content-Type': mimeType || 'application/pdf',
+      'Content-Type': 'application/json'
+    };
+    if (origin && typeof origin === 'string' && origin.trim()) {
+      headers['Origin'] = origin.trim();
+    }
+
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 12000);
     try {
       const res = await fetch('https://generativelanguage.googleapis.com/upload/v1beta/files', {
         method: 'POST',
-        headers: {
-          'x-goog-api-key': key,
-          'X-Goog-Upload-Protocol': 'resumable',
-          'X-Goog-Upload-Command': 'start',
-          'X-Goog-Upload-Header-Content-Length': String(size),
-          'X-Goog-Upload-Header-Content-Type': mimeType || 'application/pdf',
-          'Content-Type': 'application/json'
-        },
+        headers,
         body: JSON.stringify({
           file: { display_name: String(fileName || 'material').slice(0, 120) }
         }),
@@ -2181,11 +2186,13 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown):
         const errText = await res.text().catch(() => '');
         throw new Error(`No se pudo iniciar subida a Gemini (${res.status}): ${errText.slice(0, 160)}`);
       }
-      const uploadUrl = res.headers.get('x-goog-upload-url');
-      if (!uploadUrl) {
+      const rawUploadUrl = res.headers.get('x-goog-upload-url');
+      if (!rawUploadUrl) {
         throw new Error('Gemini no devolvió URL de subida resumable.');
       }
-      return { uploadUrl };
+      const safeUploadUrl = rawUploadUrl.includes(key) ? null : rawUploadUrl;
+      const chunkGranularity = Number(res.headers.get('x-goog-upload-chunk-granularity')) || 8388608;
+      return { uploadUrl: safeUploadUrl, chunkGranularity };
     } finally {
       clearTimeout(timer);
     }
@@ -2680,13 +2687,38 @@ Devuelve ÚNICAMENTE JSON válido (sin markdown):
         parsed = txtRes.parsed;
         analyzedBy = txtRes.model;
       } else {
-        const isImage = (mimeType && mimeType.startsWith('image/')) || /\.(png|jpe?g|webp|gif)$/i.test(lowerName);
-        kind = isImage ? 'image' : 'pdf';
-        finalMime = mimeType || (isImage ? 'image/png' : 'application/pdf');
-        const visRes = await analyzeVisualBinary(fileBuffer, finalMime, finalTitle);
-        parsed = visRes?.parsed || null;
-        analyzedBy = visRes?.provider ? `${visRes.provider}:${visRes.model}` : (visRes?.model || null);
-        visualAnalyzed = visRes?.visualAnalyzed !== false && Boolean(parsed);
+        const isVideo = (mimeType && mimeType.startsWith('video/')) || /\.(mp4|webm|mov|m4v|mkv)$/i.test(lowerName);
+        const isImage = !isVideo && ((mimeType && mimeType.startsWith('image/')) || /\.(png|jpe?g|webp|gif)$/i.test(lowerName));
+        kind = isVideo ? 'video' : (isImage ? 'image' : 'pdf');
+        finalMime = mimeType || (isVideo ? 'video/mp4' : (isImage ? 'image/png' : 'application/pdf'));
+
+        if (isVideo || fileBuffer.length > 12 * 1024 * 1024) {
+          let uploaded = null;
+          try {
+            const uploadBudget = Math.min(20000, Math.max(8000, getRemMs() - 15000));
+            uploaded = await this._uploadBufferToGeminiFiles(fileBuffer, finalMime, finalTitle, uploadBudget);
+            const prompt = buildVisualPrompt(`${finalMime}, "${finalTitle}"`);
+            const geminiBudget = Math.max(12000, getRemMs() - 1500);
+            const res = await this._callGeminiMultimodalJson(
+              [{ text: prompt }, { fileData: { mimeType: uploaded.mimeType || finalMime, fileUri: uploaded.uri } }],
+              geminiBudget,
+              { maxModels: 6, perModelTimeoutMs: Math.min(24000, geminiBudget) }
+            );
+            parsed = res?.parsed || null;
+            analyzedBy = res?.model ? `gemini:${res.model}` : null;
+            visualAnalyzed = Boolean(parsed);
+            if (isVideo && typeof parsed?.transcript === 'string' && parsed.transcript.trim().length > 20) {
+              fullTranscript = parsed.transcript.trim();
+            }
+          } finally {
+            if (uploaded?.name) this._deleteGeminiFile(uploaded.name);
+          }
+        } else {
+          const visRes = await analyzeVisualBinary(fileBuffer, finalMime, finalTitle);
+          parsed = visRes?.parsed || null;
+          analyzedBy = visRes?.provider ? `${visRes.provider}:${visRes.model}` : (visRes?.model || null);
+          visualAnalyzed = visRes?.visualAnalyzed !== false && Boolean(parsed);
+        }
       }
     } else if (cleanUrl) {
       if (!this._isSafeExternalUrl(cleanUrl)) {

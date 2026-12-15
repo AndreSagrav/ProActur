@@ -1092,7 +1092,23 @@ router.post('/meetings/:id/reaudit', async (req, res) => {
   }
 });
 
-// Iniciar subida resumable directa para PDFs/videos grandes (hasta 55 MB sin límite 4.5MB de Vercel)
+const TEMP_MATERIAL_BUCKET = 'proactur-temp-materials';
+let tempBucketReady = false;
+
+async function ensureTempMaterialBucket(supabase) {
+  if (!supabase || tempBucketReady) return;
+  const { error } = await supabase.storage.createBucket(TEMP_MATERIAL_BUCKET, {
+    public: false,
+    fileSizeLimit: 55 * 1024 * 1024
+  });
+  if (!error || /already\s*exists|duplicate|409/i.test(String(error.message || error.statusCode || ''))) {
+    tempBucketReady = true;
+  } else {
+    throw new Error(error.message || 'No se pudo inicializar bucket temporal en Supabase.');
+  }
+}
+
+// Iniciar subida para PDFs/videos grandes (hasta 55 MB): Gemini directo (8 MiB), Supabase Signed PUT o fallback /tmp
 router.post('/meetings/:id/materials/upload-start', async (req, res) => {
   try {
     const meeting = await storageService.getMeetingById(req.params.id);
@@ -1100,37 +1116,102 @@ router.post('/meetings/:id/materials/upload-start', async (req, res) => {
       return res.status(404).json({ error: 'Reunión no encontrada' });
     }
     const { fileName, mimeType, sizeBytes } = req.body || {};
-    const { uploadUrl } = await aiService.initGeminiResumableUpload({
-      fileName: fileName || 'material',
-      mimeType: mimeType || 'application/pdf',
-      sizeBytes: Number(sizeBytes) || 0
-    });
-    res.json({ success: true, uploadUrl });
+    const numSize = Number(sizeBytes) || 0;
+    if (numSize <= 0 || numSize > 55 * 1024 * 1024) {
+      return res.status(400).json({ error: 'El tamaño del archivo debe ser mayor a 0 y máximo 55 MB.' });
+    }
+
+    const uploadId = `up_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+    let uploadUrl = null;
+    let chunkGranularity = 8388608;
+    try {
+      const geminiInit = await aiService.initGeminiResumableUpload({
+        fileName: fileName || 'material',
+        mimeType: mimeType || 'application/pdf',
+        sizeBytes: numSize,
+        origin: req.headers.origin || ''
+      });
+      uploadUrl = geminiInit.uploadUrl || null;
+      chunkGranularity = geminiInit.chunkGranularity || 8388608;
+    } catch (geminiErr) {
+      console.warn('[Material Upload Start - Gemini Init Warning]:', geminiErr.message);
+    }
+
+    let supabaseSignedUpload = null;
+    try {
+      const supabase = getSupabaseClient();
+      if (supabase) {
+        await ensureTempMaterialBucket(supabase);
+        const safeName = String(fileName || 'material').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80) || 'material';
+        const tempPath = `uploads/${meeting.id}/${uploadId}_${safeName}`;
+        const { data: signedData, error: signedErr } = await supabase.storage
+          .from(TEMP_MATERIAL_BUCKET)
+          .createSignedUploadUrl(tempPath);
+        if (!signedErr && signedData?.signedUrl) {
+          supabaseSignedUpload = {
+            signedUrl: signedData.signedUrl,
+            path: tempPath,
+            token: signedData.token || null
+          };
+        }
+      }
+    } catch (sbErr) {
+      console.warn('[Material Upload Start - Supabase Signed URL Warning]:', sbErr.message);
+    }
+
+    res.json({ success: true, uploadId, uploadUrl, chunkGranularity, supabaseSignedUpload });
   } catch (err) {
     console.error('[Material Upload Start Error]:', err);
     res.status(500).json({ error: err.message });
   }
 });
 
-// Subir bloque (<=3 MB) hacia sesión resumable de Gemini Files API
+// Respaldo: ensamblar bloques <=3 MB en /tmp y enviar a Gemini Files API en un solo POST raw (sin restricción de 8 MiB)
 router.post('/meetings/:id/materials/upload-chunk', upload.single('chunk'), async (req, res) => {
   try {
     const chunkBuffer = req.file?.buffer;
-    const uploadUrl = req.body?.uploadUrl;
+    const uploadId = String(req.body?.uploadId || '').trim();
     const offset = Number(req.body?.offset) || 0;
     const isFinal = req.body?.isFinal === 'true' || req.body?.isFinal === true;
+    const fileName = String(req.body?.fileName || 'material').trim() || 'material';
+    const mimeType = String(req.body?.mimeType || 'application/pdf').trim() || 'application/pdf';
 
-    if (!chunkBuffer || !uploadUrl) {
-      return res.status(400).json({ error: 'Se requiere chunk y uploadUrl.' });
+    if (!chunkBuffer || !/^up_[a-zA-Z0-9_]+$/.test(uploadId)) {
+      return res.status(400).json({ error: 'Se requiere chunk y uploadId válido.' });
     }
 
-    const result = await aiService.uploadGeminiResumableChunk({
-      uploadUrl,
-      chunkBuffer,
-      offset,
-      isFinal
-    });
-    res.json(result);
+    if (!fs.existsSync(uploadDir)) {
+      fs.mkdirSync(uploadDir, { recursive: true });
+    }
+    const tmpPath = path.join(uploadDir, `${uploadId}.bin`);
+
+    if (offset === 0) {
+      fs.writeFileSync(tmpPath, chunkBuffer);
+    } else {
+      if (!fs.existsSync(tmpPath) || fs.statSync(tmpPath).size !== offset) {
+        return res.status(409).json({
+          error: 'La instancia del servidor cambió durante la subida. Reintenta subir el archivo.',
+          retryable: true
+        });
+      }
+      fs.appendFileSync(tmpPath, chunkBuffer);
+    }
+
+    if (!isFinal) {
+      return res.json({ ok: true, nextOffset: offset + chunkBuffer.length });
+    }
+
+    let fullBuffer;
+    try {
+      fullBuffer = fs.readFileSync(tmpPath);
+    } finally {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch (_) {}
+    }
+
+    const uploaded = await aiService._uploadBufferToGeminiFiles(fullBuffer, mimeType, fileName, 32000);
+    res.json({ ok: true, file: uploaded });
   } catch (err) {
     console.error('[Material Upload Chunk Error]:', err);
     res.status(500).json({ error: err.message });
@@ -1139,6 +1220,7 @@ router.post('/meetings/:id/materials/upload-chunk', upload.single('chunk'), asyn
 
 // Adjuntar y analizar visualmente PDF, imagen, documento, enlace web o video de YouTube como material de apoyo
 router.post('/meetings/:id/materials', upload.single('file'), async (req, res) => {
+  const tempStoragePath = req.body?.tempStoragePath ? String(req.body.tempStoragePath).trim() : '';
   try {
     const meeting = await storageService.getMeetingById(req.params.id);
     if (!meeting) {
@@ -1148,9 +1230,27 @@ router.post('/meetings/:id/materials', upload.single('file'), async (req, res) =
     const rawUrl = req.body?.url ? String(req.body.url).trim() : '';
     const geminiFileUri = req.body?.geminiFileUri ? String(req.body.geminiFileUri).trim() : '';
     const geminiFileName = req.body?.geminiFileName ? String(req.body.geminiFileName).trim() : '';
-    const fileBuffer = req.file?.buffer || null;
-    if (!fileBuffer && !rawUrl && !geminiFileUri) {
+    let fileBuffer = req.file?.buffer || null;
+
+    if (!fileBuffer && !rawUrl && !geminiFileUri && !tempStoragePath) {
       return res.status(400).json({ error: 'Adjunta un archivo (PDF, video, imagen, texto) o envía un enlace / video de YouTube.' });
+    }
+
+    if (!fileBuffer && !geminiFileUri && tempStoragePath) {
+      if (!tempStoragePath.startsWith(`uploads/${meeting.id}/`) || tempStoragePath.includes('..')) {
+        return res.status(400).json({ error: 'Ruta de archivo temporal inválida.' });
+      }
+      const supabase = getSupabaseClient();
+      if (!supabase) {
+        return res.status(500).json({ error: 'Supabase no disponible para recuperar el archivo temporal.' });
+      }
+      const { data: blob, error: dlErr } = await supabase.storage
+        .from(TEMP_MATERIAL_BUCKET)
+        .download(tempStoragePath);
+      if (dlErr || !blob) {
+        throw new Error(dlErr?.message || 'No se pudo descargar el archivo temporal desde Storage.');
+      }
+      fileBuffer = Buffer.from(await blob.arrayBuffer());
     }
 
     const rawT = String(meeting.transcript || '').trim();
@@ -1166,7 +1266,7 @@ router.post('/meetings/:id/materials', upload.single('file'), async (req, res) =
       userNote: req.body?.note || '',
       geminiFileUri: geminiFileUri || null,
       geminiFileName: geminiFileName || null,
-      sizeBytes: Number(req.body?.sizeBytes) || 0,
+      sizeBytes: Number(req.body?.sizeBytes) || (fileBuffer ? fileBuffer.length : 0),
       meetingContext: {
         title: meeting.title,
         summary: meeting.summary,
@@ -1213,6 +1313,11 @@ router.post('/meetings/:id/materials', upload.single('file'), async (req, res) =
   } catch (err) {
     console.error('[Meeting Material Error]:', err);
     res.status(500).json({ error: err.message });
+  } finally {
+    if (tempStoragePath) {
+      const sb = getSupabaseClient();
+      sb?.storage?.from(TEMP_MATERIAL_BUCKET).remove([tempStoragePath]).catch(() => {});
+    }
   }
 });
 

@@ -288,38 +288,93 @@ export default function MeetingDetails({ meeting, onUpdateMeeting, onReplaceMeet
             })
           });
           const startData = await parseJsonSafe(startRes);
-          if (!startRes.ok || !startData.uploadUrl) {
+          if (!startRes.ok || !startData.uploadId) {
             throw new Error(startData.error || 'No se pudo iniciar la subida por bloques.');
           }
 
-          const CHUNK_SIZE = 3 * 1024 * 1024;
-          const totalParts = Math.ceil(file.size / CHUNK_SIZE);
           let uploadedFile = null;
+          let tempStoragePath = '';
 
-          for (let part = 0; part < totalParts; part++) {
-            const offset = part * CHUNK_SIZE;
-            const end = Math.min(file.size, offset + CHUNK_SIZE);
-            const isFinal = end >= file.size;
-            setUploadProgressText(`Subiendo ${part + 1}/${totalParts}...`);
-
-            const chunkForm = new FormData();
-            chunkForm.append('chunk', file.slice(offset, end), file.name);
-            chunkForm.append('uploadUrl', startData.uploadUrl);
-            chunkForm.append('offset', String(offset));
-            chunkForm.append('isFinal', String(isFinal));
-
-            const chunkRes = await fetch(`${API}/api/meetings/${meeting.id}/materials/upload-chunk`, {
-              method: 'POST',
-              body: chunkForm
-            });
-            const chunkData = await parseJsonSafe(chunkRes);
-            if (!chunkRes.ok) {
-              throw new Error(chunkData.error || `Error subiendo bloque ${part + 1}`);
+          // Capa 1: Subida directa navegador -> Gemini en bloques múltiplos exactos de chunkGranularity (8 MiB)
+          if (startData.uploadUrl) {
+            try {
+              const gemChunkSize = Math.max(8388608, Number(startData.chunkGranularity) || 8388608);
+              for (let offset = 0; offset < file.size; offset += gemChunkSize) {
+                const end = Math.min(file.size, offset + gemChunkSize);
+                const isFinal = end >= file.size;
+                setUploadProgressText(`Subiendo directo (${Math.round((end / file.size) * 100)}%)...`);
+                const gRes = await fetch(startData.uploadUrl, {
+                  method: 'POST',
+                  headers: {
+                    'X-Goog-Upload-Offset': String(offset),
+                    'X-Goog-Upload-Command': isFinal ? 'upload, finalize' : 'upload'
+                  },
+                  body: file.slice(offset, end)
+                });
+                if (!gRes.ok && gRes.status !== 308) {
+                  throw new Error(`Gemini upload HTTP ${gRes.status}`);
+                }
+                if (isFinal) {
+                  const gPayload = await gRes.json().catch(() => ({}));
+                  uploadedFile = gPayload?.file || gPayload || null;
+                }
+              }
+            } catch (directErr) {
+              console.warn('[Material Direct Gemini Fallback]:', directErr?.message || directErr);
+              uploadedFile = null;
             }
-            if (isFinal) uploadedFile = chunkData.file;
           }
 
-          if (!uploadedFile?.uri) {
+          // Capa 2: Subida directa navegador -> Supabase Storage Signed URL (PUT sin límite de 4.5 MB de Vercel)
+          if (!uploadedFile?.uri && startData.supabaseSignedUpload?.signedUrl) {
+            try {
+              setUploadProgressText('Subiendo por canal directo...');
+              const sbRes = await fetch(startData.supabaseSignedUpload.signedUrl, {
+                method: 'PUT',
+                headers: { 'Content-Type': inferredMime || 'application/octet-stream' },
+                body: file
+              });
+              if (!sbRes.ok) {
+                throw new Error(`Supabase PUT HTTP ${sbRes.status}`);
+              }
+              tempStoragePath = startData.supabaseSignedUpload.path;
+            } catch (sbErr) {
+              console.warn('[Material Supabase PUT Fallback]:', sbErr?.message || sbErr);
+              tempStoragePath = '';
+            }
+          }
+
+          // Capa 3: Respaldo en bloques de 3 MB ensamblados en /tmp del servidor y subidos en un POST raw
+          if (!uploadedFile?.uri && !tempStoragePath) {
+            const CHUNK_SIZE = 3 * 1024 * 1024;
+            const totalParts = Math.ceil(file.size / CHUNK_SIZE);
+            for (let part = 0; part < totalParts; part++) {
+              const offset = part * CHUNK_SIZE;
+              const end = Math.min(file.size, offset + CHUNK_SIZE);
+              const isFinal = end >= file.size;
+              setUploadProgressText(`Subiendo ${part + 1}/${totalParts}...`);
+
+              const chunkForm = new FormData();
+              chunkForm.append('chunk', file.slice(offset, end), file.name);
+              chunkForm.append('uploadId', startData.uploadId);
+              chunkForm.append('offset', String(offset));
+              chunkForm.append('isFinal', String(isFinal));
+              chunkForm.append('fileName', file.name);
+              chunkForm.append('mimeType', inferredMime);
+
+              const chunkRes = await fetch(`${API}/api/meetings/${meeting.id}/materials/upload-chunk`, {
+                method: 'POST',
+                body: chunkForm
+              });
+              const chunkData = await parseJsonSafe(chunkRes);
+              if (!chunkRes.ok) {
+                throw new Error(chunkData.error || `Error subiendo bloque ${part + 1}`);
+              }
+              if (isFinal) uploadedFile = chunkData.file;
+            }
+          }
+
+          if (!uploadedFile?.uri && !tempStoragePath) {
             throw new Error('No se recibió el identificador del archivo tras completar la subida.');
           }
 
@@ -328,8 +383,9 @@ export default function MeetingDetails({ meeting, onUpdateMeeting, onReplaceMeet
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-              geminiFileUri: uploadedFile.uri,
-              geminiFileName: uploadedFile.name,
+              geminiFileUri: uploadedFile?.uri || '',
+              geminiFileName: uploadedFile?.name || '',
+              tempStoragePath,
               fileName: file.name,
               mimeType: inferredMime,
               sizeBytes: file.size
