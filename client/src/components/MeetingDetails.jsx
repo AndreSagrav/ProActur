@@ -126,6 +126,7 @@ export default function MeetingDetails({ meeting, onUpdateMeeting, onReplaceMeet
     () => Boolean(detectSessionCategory(meeting).isLearning || (Array.isArray(meeting.supportMaterials) && meeting.supportMaterials.length > 0))
   );
   const [uploadingMaterial, setUploadingMaterial] = useState(false);
+  const [applyingTranscriptId, setApplyingTranscriptId] = useState(null);
   const [materialUrlInput, setMaterialUrlInput] = useState('');
   const [materialError, setMaterialError] = useState(null);
   const [expandedMaterialId, setExpandedMaterialId] = useState(null);
@@ -312,6 +313,24 @@ export default function MeetingDetails({ meeting, onUpdateMeeting, onReplaceMeet
       if (data.meeting) onReplaceMeeting?.(data.meeting);
     } catch (err) {
       setMaterialError(err.message || 'No se pudo eliminar el material.');
+    }
+  };
+
+  const handleApplyMaterialTranscript = async (materialId) => {
+    if (!meeting?.id || !materialId || applyingTranscriptId) return;
+    setApplyingTranscriptId(materialId);
+    setMaterialError(null);
+    try {
+      const res = await fetch(`${API}/api/meetings/${meeting.id}/materials/${materialId}/apply-transcript`, {
+        method: 'POST'
+      });
+      const data = await parseJsonSafe(res);
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      if (data.meeting) onReplaceMeeting?.(data.meeting);
+    } catch (err) {
+      setMaterialError(err.message || 'No se pudo aplicar la transcripción del video.');
+    } finally {
+      setApplyingTranscriptId(null);
     }
   };
 
@@ -759,7 +778,7 @@ export default function MeetingDetails({ meeting, onUpdateMeeting, onReplaceMeet
                 value={materialUrlInput}
                 onChange={(e) => setMaterialUrlInput(e.target.value)}
                 disabled={uploadingMaterial}
-                placeholder="Pega enlace de YouTube, PDF en Drive o web técnica..."
+                placeholder="Pega enlace de YouTube, video/PDF en Google Drive o web técnica..."
                 className="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-amber-500"
               />
               <button
@@ -777,7 +796,8 @@ export default function MeetingDetails({ meeting, onUpdateMeeting, onReplaceMeet
             <div className="space-y-2 pt-1">
               {supportMaterials.map((mat) => {
                 const isExpanded = expandedMaterialId === mat.id;
-                const kindEmoji = mat.kind === 'youtube' ? '🎬' : mat.kind === 'image' ? '🖼️' : mat.kind === 'pdf' ? '📄' : '🔗';
+                const kindEmoji = (mat.kind === 'youtube' || mat.kind === 'video') ? '🎬' : mat.kind === 'image' ? '🖼️' : mat.kind === 'pdf' ? '📄' : '🔗';
+                const transcriptWordCount = mat.transcriptWords || (mat.transcript ? String(mat.transcript).trim().split(/\s+/).filter(Boolean).length : 0);
                 return (
                   <div key={mat.id} className="bg-slate-900/80 border border-slate-800 rounded-xl p-3 space-y-2">
                     <div className="flex items-start justify-between gap-2">
@@ -792,6 +812,11 @@ export default function MeetingDetails({ meeting, onUpdateMeeting, onReplaceMeet
                           }`}>
                             {mat.visualAnalyzed ? '👁️ Visto visualmente por IA' : '✓ Indexado para IA'}
                           </span>
+                          {transcriptWordCount > 0 && (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+                              📝 {transcriptWordCount.toLocaleString()} pal.
+                            </span>
+                          )}
                           {mat.analyzedBy && (
                             <span className="text-[10px] font-mono text-slate-500">{mat.analyzedBy}</span>
                           )}
@@ -802,6 +827,17 @@ export default function MeetingDetails({ meeting, onUpdateMeeting, onReplaceMeet
                       </div>
 
                       <div className="flex items-center gap-1 shrink-0">
+                        {mat.transcript && mat.transcript.length >= 30 && (
+                          <button
+                            type="button"
+                            disabled={applyingTranscriptId === mat.id}
+                            onClick={() => handleApplyMaterialTranscript(mat.id)}
+                            className="px-2 py-1 rounded-lg text-[10px] font-bold bg-indigo-500/20 hover:bg-indigo-500/35 disabled:opacity-50 text-indigo-200 border border-indigo-500/35 transition-colors"
+                            title="Guardar la transcripción de este video como transcripción principal de la sesión"
+                          >
+                            {applyingTranscriptId === mat.id ? 'Aplicando...' : 'Usar transcripción'}
+                          </button>
+                        )}
                         {mat.url && (
                           <a
                             href={mat.url}
@@ -824,7 +860,7 @@ export default function MeetingDetails({ meeting, onUpdateMeeting, onReplaceMeet
                       </div>
                     </div>
 
-                    {(Array.isArray(mat.visualInsights) && mat.visualInsights.length > 0 || mat.extractedContent) && (
+                    {(Array.isArray(mat.visualInsights) && mat.visualInsights.length > 0 || mat.extractedContent || mat.transcript) && (
                       <div>
                         <button
                           type="button"
@@ -849,6 +885,16 @@ export default function MeetingDetails({ meeting, onUpdateMeeting, onReplaceMeet
                               <pre className="p-2.5 rounded-lg bg-slate-950 border border-slate-800 text-[11px] font-mono text-slate-300 whitespace-pre-wrap max-h-56 overflow-y-auto">
                                 {mat.extractedContent}
                               </pre>
+                            )}
+                            {mat.transcript && mat.transcript !== mat.extractedContent && (
+                              <div className="space-y-1">
+                                <div className="text-[10px] font-bold uppercase tracking-wider text-indigo-300">
+                                  Transcripción del video ({transcriptWordCount.toLocaleString()} palabras)
+                                </div>
+                                <pre className="p-2.5 rounded-lg bg-slate-950 border border-indigo-500/20 text-[11px] font-mono text-slate-300 whitespace-pre-wrap max-h-56 overflow-y-auto">
+                                  {mat.transcript}
+                                </pre>
+                              </div>
                             )}
                           </div>
                         )}

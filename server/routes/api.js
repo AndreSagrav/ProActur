@@ -1126,18 +1126,33 @@ router.post('/meetings/:id/materials', upload.single('file'), async (req, res) =
     const tagSet = new Set(existingTags);
     tagSet.add('material-visual');
     if (material.kind === 'youtube') tagSet.add('video-youtube');
+    if (material.kind === 'video') tagSet.add('video-analizado');
 
     const sessionType = meeting.sessionType || aiService.classifySessionType(meeting);
-    const updated = await storageService.updateMeeting(meeting.id, {
+    const updatePatch = {
       supportMaterials: nextMaterials,
       sessionType,
       tags: Array.from(tagSet)
-    });
+    };
+
+    let transcriptSynced = false;
+    const isVideoMaterial = material.kind === 'youtube' || material.kind === 'video';
+    const hasRichVideoTranscript = Boolean(material.transcript && material.transcript.trim().length >= 100);
+    const hasShortMeetingTranscript = (meeting.transcript || '').trim().length < 250;
+    const forceReplace = req.body?.replaceTranscript === true || req.body?.replaceTranscript === 'true';
+
+    if (isVideoMaterial && hasRichVideoTranscript && (hasShortMeetingTranscript || forceReplace)) {
+      updatePatch.transcript = material.transcript.trim();
+      transcriptSynced = true;
+    }
+
+    const updated = await storageService.updateMeeting(meeting.id, updatePatch);
 
     res.json({
       success: true,
       material,
-      meeting: updated || { ...meeting, supportMaterials: nextMaterials, sessionType, tags: Array.from(tagSet) }
+      transcriptSynced,
+      meeting: updated || { ...meeting, ...updatePatch }
     });
   } catch (err) {
     console.error('[Meeting Material Error]:', err);
@@ -1165,6 +1180,39 @@ router.delete('/meetings/:id/materials/:materialId', async (req, res) => {
     });
   } catch (err) {
     console.error('[Meeting Delete Material Error]:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Usar la transcripción extraída de un video/material como transcripción principal de la sesión
+router.post('/meetings/:id/materials/:materialId/apply-transcript', async (req, res) => {
+  try {
+    const meeting = await storageService.getMeetingById(req.params.id);
+    if (!meeting) {
+      return res.status(404).json({ error: 'Reunión no encontrada' });
+    }
+
+    const existing = Array.isArray(meeting.supportMaterials) ? meeting.supportMaterials : [];
+    const mat = existing.find(m => m && m.id === req.params.materialId);
+    if (!mat) {
+      return res.status(404).json({ error: 'Material no encontrado en esta sesión' });
+    }
+
+    const sourceTranscript = String(mat.transcript || mat.extractedContent || '').trim();
+    if (sourceTranscript.length < 30) {
+      return res.status(400).json({ error: 'Este material no contiene una transcripción utilizable.' });
+    }
+
+    const updated = await storageService.updateMeeting(meeting.id, {
+      transcript: sourceTranscript
+    });
+
+    res.json({
+      success: true,
+      meeting: updated || { ...meeting, transcript: sourceTranscript }
+    });
+  } catch (err) {
+    console.error('[Meeting Apply Material Transcript Error]:', err);
     res.status(500).json({ error: err.message });
   }
 });

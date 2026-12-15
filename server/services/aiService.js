@@ -86,20 +86,15 @@ class AIService {
     };
   }
 
-  buildWhisperPrompt(meetingTitle = '', recentTranscript = '') {
-    // NUNCA inyectar texto previo de la transcripción en prompt: en Whisper provoca bucles
-    // auto-reforzados de alucinación ("Sose of this, the Lord...", "Tema. Tema...").
+  buildWhisperPrompt(meetingTitle = '') {
+    // NUNCA inyectar listas de marcas (HikCentral, etc.) ni texto previo de la transcripción en prompt:
+    // Whisper repite literalmente las listas del prompt durante pausas o ruido de fondo.
     const cleanTitle = (meetingTitle && !this.isGenericTitle(meetingTitle)) ? meetingTitle.trim() : '';
-    const ctx = `${cleanTitle} ${String(recentTranscript || '').slice(0, 600)}`.toLowerCase();
-    const parts = [];
-    if (cleanTitle) parts.push(cleanTitle);
-    if (/vsol|v-sol|olt|onu|ont|gpon|xgpon|iptv|igmp|vlan|sip|fibra|odn|omci|otdr|wdm|odf|ince|stb|wireshark|huawei|zte/.test(ctx)) {
-      parts.push('V-SOL, INCE, OLT, ONU, ONT, OTDR, WDM, ODF, GPON, XGS-PON, ODN, OMCI, IPTV, IGMP, VLAN, SIP, RTP.');
+    if (!cleanTitle) return '';
+    if (/hikcentral|ivms|pcnvr|deepinmind|fallos\s+en\s+transcripci[oó]n|alucinaciones\s+de\s+whisper/i.test(cleanTitle)) {
+      return '';
     }
-    if (/hik|ivms|cctv|nvr|dvr|deepinmind|pcnvr/.test(ctx)) {
-      parts.push(WHISPER_GLOSSARY_CCTV);
-    }
-    return parts.join('. ').slice(0, 260);
+    return cleanTitle.slice(0, 80);
   }
 
   /**
@@ -108,8 +103,12 @@ class AIService {
   collapseWhisperLoops(text) {
     if (!text || typeof text !== 'string') return '';
     let out = text;
-    // Ecos del prompt de glosario
+    // Ecos del prompt de glosario y listas filtradas literalmente por Whisper
     out = out.replace(/\b(?:Vocabulario clave|Contexto previo)\s*[:,]?\s*(?:etc\.?)?/gi, ' ');
+    out = out.replace(/\bHikCentral\s*,\s*HikCentral\s+Professional[\s\S]{0,140}?(?:DVR|NVR|DeepinMind|PCNVR)\.?/gi, ' ');
+    out = out.replace(/\b(?:HikCentral\s+Professional|iVMS-4200|PCNVR|DeepinMind)(?:\s*[,;/]\s*(?:HikCentral(?:\s+Professional)?|iVMS-4200|PCNVR|DeepinMind|Hikvision|NVR|DVR)){2,}\.?/gi, ' ');
+    out = out.replace(/\bV-?SOL\s*,\s*(?:INCE\s*,\s*)?OLT\s*,\s*ONU\s*,\s*ONT[\s\S]{0,200}?(?:Wireshark|RTP)\.?/gi, ' ');
+    out = out.replace(/\b(?:sose\s+of\s+this|for\s+the\s+musical\s+service|the\s+lord\s+has\s+fulfilled|tla[-\s]?tv)\b/gi, ' ');
     // Dos pasadas para limpiar bucles anidados (ej. "Tema no no no. Tema no no no. Tema no no no")
     // sin recortar nunca subcadenas dentro de palabras (anclado por (?<![\p{L}\p{N}])).
     for (let pass = 0; pass < 2; pass++) {
@@ -360,11 +359,14 @@ Debes responder ÚNICAMENTE con un objeto JSON válido (sin markdown, sin bloque
    */
   normalizeDomainTerminology(text) {
     if (!text || typeof text !== 'string') return '';
-    const replacements = [
-      [/\b(?:XEMERAL|Getic\s+Central|Hit\s*Central|X-?Centra|Psy\s*Central|Hic\s+Central|Hik\s+Central|Xcentral|X-Terminal|KDIC\s+Central|Kitschner)\b/gi, 'HikCentral'],
-      [/\b(?:BMS|IBMS|IBM\s+S)\b/gi, 'iVMS-4200'],
+    const hasCctvContext = /\b(?:hikvision|cctv|c[aá]mara(?:s)?\s+de\s+seguridad|videovigilancia|grabador\s+(?:nvr|dvr))\b/i.test(text);
+    const cctvReplacements = [
+      [/\b(?:XEMERAL|Getic\s+Central|Psy\s*Central|Hic\s+Central|Hik\s+Central|KDIC\s+Central)\b/gi, 'HikCentral'],
+      [/\b(?:IBMS|IBM\s+S)\b/gi, 'iVMS-4200'],
       [/\bPCNBR\b/gi, 'PCNVR'],
-      [/\bDeepming\b/gi, 'DeepinMind'],
+      [/\bDeepming\b/gi, 'DeepinMind']
+    ];
+    const telecomReplacements = [
       [/\bBILAM\b/gi, 'VLAN'],
       [/\bIGNP\b/gi, 'IGMP'],
       [/\bWai[-\s]?Mashar\b/gi, 'Wireshark'],
@@ -376,7 +378,12 @@ Debes responder ÚNICAMENTE con un objeto JSON válido (sin markdown, sin bloque
       [/\bIPUES\s*6\b/gi, 'IPv6']
     ];
     let out = text;
-    for (const [pattern, replacement] of replacements) {
+    if (hasCctvContext) {
+      for (const [pattern, replacement] of cctvReplacements) {
+        out = out.replace(pattern, replacement);
+      }
+    }
+    for (const [pattern, replacement] of telecomReplacements) {
       out = out.replace(pattern, replacement);
     }
     return out;
@@ -675,8 +682,11 @@ INSTRUCCIONES CRÍTICAS:
 2. En "summary" (máximo 170 palabras), usa siempre este formato limpio:
    - Primera línea: "🔴 AHORA: [1 frase concreta sobre lo que se está tratando en este momento]"
    - Debajo: "📌 EVOLUCIÓN Y SÍNTESIS:" seguido de 1 a 6 viñetas ("•") concretas según evidencia real. Al avanzar la reunión, consolida los temas anteriores y añade los bloques nuevos sin quedar estancado en el inicio.
-3. Respeta estrictamente la terminología real de esta sesión. PROHIBIDO inyectar nombres de otros dominios o herramientas no mencionadas (como HikCentral, iVMS o sistemas ajenos) si no aparecen en el audio.
-4. CERO RELLENO CORPORATIVO Y CERO INVENCIONES: Incluye SOLO los elementos con evidencia real (de 0 a 12 en keyTopics/keyDecisions, 0 a 10 en actionItems, 0 a 8 en proactiveAdvice). PROHIBIDO poner meta-decisiones sobre la llamada en keyDecisions (como "Mantener la sesión abierta", "Continuar con la exposición", "Mantener la interacción en el chat" o "Continuar la transmisión"): solo guarda acuerdos técnicos o de negocio reales; si no hay, devuelve []. Si no hay contenido nuevo o útil, devuelve pocas viñetas o listas vacías; PROHIBIDO inventar relleno.
+3. Respeta estrictamente la terminología real del tema principal de esta sesión. PROHIBIDO centrar la minuta en herramientas ajenas (como HikCentral o iVMS) si solo hubo 1 o 2 menciones sueltas o ruido de glosario, y PROHIBIDO resumir quejas del micrófono o "fallos de transcripción" cuando haya tema técnico o de negocio real.
+4. CERO RELLENO CORPORATIVO, PERO SÍ RIGOR EN DECISIONES Y TAREAS:
+   - PROHIBIDO poner meta-decisiones sobre la llamada en "keyDecisions" ("Mantener la sesión abierta", "Continuar con la exposición", "Mantener la interacción en el chat", "Continuar la transmisión").
+   - En reuniones de negocio, "keyDecisions" guarda acuerdos tomados y "actionItems" guarda compromisos con responsable/plazo.
+   - En CAPACITACIONES, CURSOS O SESIONES TÉCNICAS, NO dejes vacíos estos campos: "keyDecisions" DEBE extraer las reglas técnicas clave, criterios de diseño, umbrales obligatorios y conclusiones operativas enseñadas (ej. topología de conexiones, límites de potencia, modos de operación), y "actionItems" DEBE extraer procedimientos prácticos, pasos de configuración y validaciones de diagnóstico explicadas en la sesión. Si no hay contenido real todavía, devuelve [].
 5. ${audioOnlyMode
   ? 'AUDIO ADJUNTO DIRECTO: Escucha con máxima atención el clip de audio adjunto y transcribe en "transcript" TODO lo hablado palabra por palabra en su idioma ORIGINAL. Si el clip contiene únicamente silencio o ruido ininteligible sin palabras claras, devuelve "transcript": "" y conserva exactamente el resumen previo sin inventar nada.'
   : 'NO devuelvas campo "transcript" porque el servidor ya conserva la transcripción íntegra.'}
@@ -1506,6 +1516,9 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
     const getRemainingMs = () => timeBudgetMs - (Date.now() - startedAt);
     const cleanTranscript = this.collapseWhisperLoops(this.normalizeDomainTerminology((transcript || '').trim()));
     const cleanNotes = (userNotes || '').trim();
+    const isMetaFailureText = (txt) => /fallos\s+en\s+transcripci[oó]n|bucles\s+fon[eé]ticos|alucinaciones\s+de\s+whisper|audio\s+distorsionado/i.test(String(txt || ''));
+    const safeDraftTitle = (!isMetaFailureText(draft.title) && !isMetaFailureText(meetingTitle)) ? (meetingTitle || draft.title || '') : '';
+    const safeDraftSummary = !isMetaFailureText(draft.summary) ? (draft.summary || '') : '';
 
     if (cleanTranscript.length < 100 && cleanNotes.length < 40) {
       return {
@@ -1526,15 +1539,15 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown) con este formato exacto:
 
     const buildPass1Prompt = (maxChars) => {
       const scopedTranscript = cleanTranscript.length > maxChars
-        ? this.buildSmartTranscriptContext(cleanTranscript, `${meetingTitle} acuerdos decisiones tareas responsables fechas conclusiones`, maxChars)
+        ? this.buildSmartTranscriptContext(cleanTranscript, `${safeDraftTitle} acuerdos decisiones tareas configuracion procedimientos conclusiones`, maxChars)
         : cleanTranscript;
 
       return `Eres el Analista Ejecutivo Senior de ProActur AI. Realiza una REVISIÓN PROFUNDA, RIGUROSA Y FIEL de la siguiente reunión o capacitación completa.
 
-TÍTULO PRELIMINAR: ${meetingTitle || draft.title || 'Sin título'}
+TÍTULO PRELIMINAR: ${safeDraftTitle || 'Sin título'}
 ${cleanNotes ? `NOTAS MANUALES DEL USUARIO:\n${cleanNotes}\n` : ''}
 BORRADOR PREVIO EN VIVO (puede estar incompleto o requerir consolidación):
-- Resumen previo: ${JSON.stringify(draft.summary || '')}
+- Resumen previo: ${JSON.stringify(safeDraftSummary)}
 - Decisiones previas: ${JSON.stringify(draft.keyDecisions || [])}
 - Tareas previas: ${JSON.stringify(draft.actionItems || [])}
 
@@ -1544,10 +1557,13 @@ ${scopedTranscript}
 """
 
 REGLAS DE EXCELENCIA:
-0. IDIOMA: La transcripción puede estar en inglés u otro idioma, o mezclada. Compréndela en su idioma original y redacta TODO el JSON en ESPAÑOL profesional. Descarta ruido del reconocimiento de voz (frases inconexas o repetidas sin sentido): nunca lo conviertas en acuerdos o tareas.
-1. FIDELIDAD ABSOLUTA: Basa cada frase, cifra, nombre, decisión y tarea ÚNICAMENTE en lo que realmente aparece en la transcripción o las notas. CERO invenciones.
-2. PROFUNDIDAD EJECUTIVA: Sintetiza en "summary" un resumen estructurado, claro y completo (2 a 3 párrafos o bloques bien articulados) cubriendo objetivo, hallazgos/temas centrales y conclusiones.
-3. COBERTURA TOTAL: Extrae TODOS los temas relevantes ("keyTopics"), decisiones/conclusiones concretas ("keyDecisions"), tareas con responsable/plazo/prioridad ("actionItems") y evaluación estratégica con riesgos, vacíos o próximos pasos ("proactiveAdvice").
+0. IDIOMA: La transcripción puede estar en inglés u otro idioma, o mezclada. Compréndela en su idioma original y redacta TODO el JSON en ESPAÑOL profesional. Descarta ruido del reconocimiento de voz (bucles, frases inconexas) y quejas incidentales del micrófono: nunca los conviertas en tema central, acuerdos ni tareas.
+1. PROHIBIDO META-REPORTES Y FALSOS TEMAS: PROHIBIDO titular o resumir la sesión como "Fallos de transcripción ASR", "Bucles de Whisper" o "Audio distorsionado" si existe contenido temático real. Asimismo, NO centres la minuta en HikCentral / Hikvision si solo hubo 1 o 2 menciones aisladas.
+2. FIDELIDAD ABSOLUTA: Basa cada frase, cifra, nombre, regla, decisión y tarea ÚNICAMENTE en lo que realmente aparece en la transcripción o las notas. CERO invenciones.
+3. PROFUNDIDAD EJECUTIVA: Sintetiza en "summary" un resumen estructurado, claro y completo (2 a 3 párrafos o bloques bien articulados) cubriendo objetivo, hallazgos/temas centrales y conclusiones.
+4. COBERTURA OBLIGATORIA DE DECISIONES Y TAREAS:
+   - En reuniones: "keyDecisions" extrae acuerdos tomados y "actionItems" compromisos con responsable y plazo.
+   - En capacitaciones, cursos o sesiones técnicas: "keyDecisions" DEBE extraer SIEMPRE las reglas técnicas clave, criterios de diseño, umbrales obligatorios y conclusiones operativas explicadas; y "actionItems" DEBE extraer SIEMPRE procedimientos prácticos, pasos de configuración y validaciones técnicas recomendadas. Nunca los dejes vacíos si la sesión enseña reglas o pasos concretos.
 
 Devuelve ÚNICAMENTE un JSON válido (sin markdown):
 {
@@ -1644,10 +1660,11 @@ ${evidenceTranscript}
 """
 
 LISTA DE VERIFICACIÓN OBLIGATORIA:
-0. La transcripción puede estar en otro idioma: verifica contra el original y entrega TODO en ESPAÑOL. Elimina ítems que provengan de ruido o frases sin sentido del reconocimiento de voz.
-1. ELIMINA o CORRIGE cualquier dato, cifra, fecha, nombre o acuerdo en el borrador que NO esté respaldado por la transcripción/notas (cero alucinaciones).
-2. RESCATA cualquier decisión importante, compromiso con responsable/plazo o riesgo crítico que se dijo en la transcripción y faltó en el borrador.
-3. EVALÚA la calidad con un "fidelityScore" (0 a 100) y enlista brevemente qué corregiste o confirmaste en "correctionsMade".
+0. La transcripción puede estar en otro idioma: verifica contra el original y entrega TODO en ESPAÑOL. Elimina ítems que provengan de ruido, listas filtradas de marcas (como HikCentral/iVMS sin relación real con la sesión) o quejas incidentales del micrófono.
+1. PROHIBIDO convertir el título o el resumen en un meta-reporte sobre "fallos ASR" o "bucles de Whisper" si hay contenido sustantivo en la sesión.
+2. ELIMINA o CORRIGE cualquier dato, cifra, fecha, nombre o acuerdo en el borrador que NO esté respaldado por el tema real de la transcripción/notas (cero alucinaciones).
+3. RESCATA decisiones clave (acuerdos O reglas técnicas, criterios obligatorios y conclusiones de capacitación en "keyDecisions") y tareas/procedimientos prácticos ("actionItems") que se explicaron en la transcripción y faltaron en el borrador.
+4. EVALÚA la calidad con un "fidelityScore" (0 a 100) y enlista brevemente qué corregiste o confirmaste en "correctionsMade".
 
 Devuelve ÚNICAMENTE un JSON válido (sin markdown):
 {
@@ -1738,16 +1755,17 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown):
     return 'reunion';
   }
 
-  _formatSupportMaterialsContext(materials = [], maxChars = 40000) {
+  _formatSupportMaterialsContext(materials = [], maxChars = 90000) {
     if (!Array.isArray(materials) || materials.length === 0) return '';
     const labels = {
       pdf: 'PDF / PRESENTACIÓN VISUAL',
       image: 'IMAGEN / DIAPOSITIVA',
       youtube: 'VIDEO YOUTUBE VISTO POR IA',
+      video: 'VIDEO ANALIZADO VISUALMENTE POR IA',
       link: 'ENLACE TÉCNICO',
       text: 'DOCUMENTO DE TEXTO'
     };
-    const perItemBudget = Math.max(1200, Math.floor(maxChars / Math.min(materials.length, 8)));
+    const perItemBudget = Math.max(1500, Math.floor(maxChars / Math.min(materials.length, 8)));
     const blocks = [];
     let totalLen = 0;
 
@@ -1759,11 +1777,20 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown):
         ? `Hallazgos visuales / diagramas:\n${m.visualInsights.slice(0, 10).map(v => `  • ${v}`).join('\n')}`
         : '';
       const rawContent = String(m.extractedContent || '').trim();
-      const overhead = (m.title || '').length + (m.summary || '').length + insights.length + 160;
-      const contentBudget = Math.max(400, perItemBudget - overhead);
+      const rawTranscript = String(m.transcript || '').trim();
+      const hasDistinctTranscript = rawTranscript && rawTranscript.length > 40 && rawTranscript !== rawContent;
+
+      const overhead = (m.title || '').length + (m.summary || '').length + insights.length + 180;
+      const remainingBudget = Math.max(500, perItemBudget - overhead);
+      const contentBudget = hasDistinctTranscript ? Math.floor(remainingBudget * 0.45) : remainingBudget;
+      const transcriptBudget = hasDistinctTranscript ? Math.max(400, remainingBudget - contentBudget) : 0;
+
       const slicedContent = rawContent.length > contentBudget
         ? `${rawContent.slice(0, contentBudget)}... [recortado]`
         : rawContent;
+      const slicedTranscript = hasDistinctTranscript
+        ? (rawTranscript.length > transcriptBudget ? `${rawTranscript.slice(0, transcriptBudget)}... [recortado]` : rawTranscript)
+        : '';
 
       const block = [
         `--- [${tag} #${i + 1}: "${m.title || 'Sin título'}"] ---`,
@@ -1771,7 +1798,8 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown):
         m.visualAnalyzed ? 'Analizado visualmente (diapositivas/diagramas/video): Sí' : null,
         m.summary ? `Síntesis: ${m.summary}` : null,
         insights || null,
-        slicedContent ? `Contenido extraído:\n${slicedContent}` : null
+        slicedContent ? `Contenido extraído:\n${slicedContent}` : null,
+        slicedTranscript ? `Transcripción del video:\n${slicedTranscript}` : null
       ].filter(Boolean).join('\n');
 
       if (totalLen + block.length > maxChars && blocks.length > 0) break;
@@ -1821,11 +1849,15 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown):
     const str = String(rawUrl || '').trim();
     const gdriveMatch = str.match(/drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]+)/i);
     if (gdriveMatch) {
-      return `https://drive.google.com/uc?export=download&id=${gdriveMatch[1]}`;
+      return `https://drive.usercontent.google.com/download?id=${gdriveMatch[1]}&export=download&confirm=t`;
     }
     const gdriveOpen = str.match(/drive\.google\.com\/open\?id=([a-zA-Z0-9_-]+)/i);
     if (gdriveOpen) {
-      return `https://drive.google.com/uc?export=download&id=${gdriveOpen[1]}`;
+      return `https://drive.usercontent.google.com/download?id=${gdriveOpen[1]}&export=download&confirm=t`;
+    }
+    const gdriveUc = str.match(/drive\.google\.com\/uc\?(?:[^#]*&)?id=([a-zA-Z0-9_-]+)/i);
+    if (gdriveUc) {
+      return `https://drive.usercontent.google.com/download?id=${gdriveUc[1]}&export=download&confirm=t`;
     }
     return str;
   }
@@ -2046,6 +2078,79 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown):
     }
   }
 
+  async _uploadBufferToGeminiFiles(buffer, mimeType, displayName = 'material_video', timeoutMs = 24000) {
+    const key = config.GEMINI_API_KEY;
+    if (!key) throw new Error('GEMINI_API_KEY no configurada para subir video multimodal.');
+    const startedAt = Date.now();
+    const controller = new AbortController();
+    const uploadTimer = setTimeout(() => controller.abort(), Math.min(timeoutMs, 20000));
+
+    let fileObj = null;
+    try {
+      const uploadRes = await fetch('https://generativelanguage.googleapis.com/upload/v1beta/files?uploadType=media', {
+        method: 'POST',
+        headers: {
+          'x-goog-api-key': key,
+          'Content-Type': mimeType || 'video/mp4',
+          'X-Goog-Upload-Protocol': 'raw',
+          'X-Goog-Upload-File-Name': encodeURIComponent(String(displayName || 'material_video').slice(0, 120))
+        },
+        body: buffer,
+        signal: controller.signal
+      });
+      if (!uploadRes.ok) {
+        const errText = await uploadRes.text().catch(() => '');
+        throw new Error(`Gemini Files upload (${uploadRes.status}): ${errText.slice(0, 180)}`);
+      }
+      const payload = await uploadRes.json();
+      fileObj = payload?.file || payload;
+    } finally {
+      clearTimeout(uploadTimer);
+    }
+
+    if (!fileObj?.name || !fileObj?.uri) {
+      throw new Error('Gemini Files API no devolvió URI válida para el video.');
+    }
+
+    while (fileObj.state === 'PROCESSING' && (Date.now() - startedAt) < timeoutMs) {
+      await new Promise(r => setTimeout(r, 1500));
+      const checkCtrl = new AbortController();
+      const checkTimer = setTimeout(() => checkCtrl.abort(), 4000);
+      try {
+        const stRes = await fetch(`https://generativelanguage.googleapis.com/v1beta/${fileObj.name}`, {
+          headers: { 'x-goog-api-key': key },
+          signal: checkCtrl.signal
+        });
+        if (stRes.ok) {
+          const stData = await stRes.json();
+          if (stData?.state) fileObj = stData;
+        }
+      } catch (_) {
+      } finally {
+        clearTimeout(checkTimer);
+      }
+    }
+
+    if (fileObj.state === 'FAILED') {
+      throw new Error('Gemini no pudo decodificar el archivo de video.');
+    }
+
+    return {
+      name: fileObj.name,
+      uri: fileObj.uri,
+      mimeType: fileObj.mimeType || mimeType
+    };
+  }
+
+  _deleteGeminiFile(fileName) {
+    const key = config.GEMINI_API_KEY;
+    if (!key || !fileName) return;
+    fetch(`https://generativelanguage.googleapis.com/v1beta/${fileName}`, {
+      method: 'DELETE',
+      headers: { 'x-goog-api-key': key }
+    }).catch(() => {});
+  }
+
   async _fetchYoutubeMetadataAndCaptions(videoId, canonicalYtUrl) {
     let title = '';
     let author = '';
@@ -2150,7 +2255,7 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown):
               .replace(/&gt;/g, '>')
               .replace(/\s+/g, ' ')
               .trim()
-              .slice(0, 40000);
+              .slice(0, 180000);
           }
         } catch (_) {}
       }
@@ -2185,13 +2290,15 @@ EXTRAE CON FIDELIDAD ABSOLUTA EN ESPAÑOL:
 2. "summary": Síntesis ejecutiva clara (2 a 4 oraciones) de lo que enseña o muestra el material.
 3. "visualInsights": Arreglo (máx 10 ítems) describiendo diagramas de arquitectura, flujos de red/señalización, topologías, diapositivas clave, capturas, pantallas o tablas visuales mostradas.
 4. "extractedContent": Texto estructurado detallado con TODOS los comandos CLI, parámetros técnicos, umbrales numéricos, protocolos, modelos de equipos, tablas y pasos clave visibles en las láminas/video/documento. NO resumas en exceso ni omitas datos técnicos críticos; cero invenciones.
+5. "transcript": Transcripción fiel y detallada de lo explicado/hablado en el video en su idioma original (si es video y no hay subtítulos adjuntos; en PDF/imagen dejar cadena vacía "").
 
 Devuelve ÚNICAMENTE JSON válido (sin markdown):
 {
   "title": "Título del material",
   "summary": "Resumen breve y preciso",
   "visualInsights": ["Diagrama/Diapositiva 1: ..."],
-  "extractedContent": "Contenido técnico completo, comandos y parámetros extraídos"
+  "extractedContent": "Contenido técnico completo, comandos y parámetros extraídos",
+  "transcript": "Transcripción hablada del video si aplica, o vacío"
 }`;
 
     let kind = 'link';
@@ -2202,6 +2309,7 @@ Devuelve ÚNICAMENTE JSON válido (sin markdown):
     let analyzedBy = null;
     let parsed = null;
     let rawFallbackText = '';
+    let fullTranscript = '';
 
     const totalStart = Date.now();
     const TOTAL_BUDGET_MS = 48000;
@@ -2284,8 +2392,8 @@ Devuelve ÚNICAMENTE JSON válido (sin markdown):
     };
 
     const analyzeTextStructured = async (textPayload, label, useSearch = false, timeBudgetMs = 24000) => {
-      const clipped = String(textPayload || '').slice(0, 36000);
-      rawFallbackText = clipped.slice(0, 14000);
+      const clipped = String(textPayload || '').slice(0, 45000);
+      rawFallbackText = clipped.slice(0, 22000);
       const prompt = `${buildVisualPrompt(`texto/enlace "${label}"`)}\n\nCONTENIDO EXTRAÍDO DE LA FUENTE:\n"""\n${clipped}\n"""`;
       const qRes = await this._runLongContextQuery(
         prompt,
@@ -2339,6 +2447,7 @@ Devuelve ÚNICAMENTE JSON válido (sin markdown):
         // A. Extracción rápida paralela (InnerTube + oEmbed + Subtítulos) en máx ~6s
         const ytMeta = await this._fetchYoutubeMetadataAndCaptions(ytId, canonicalYtUrl);
         if (ytMeta.title) finalTitle = ytMeta.title;
+        if (ytMeta.captionText) fullTranscript = ytMeta.captionText;
 
         // B. Visión nativa de Gemini sobre el video, reservando siempre >=15s para fallback si falla o supera presupuesto
         const ytPrompt = buildVisualPrompt(`Video de YouTube "${finalTitle}" (${canonicalYtUrl})`);
@@ -2374,6 +2483,9 @@ Devuelve ÚNICAMENTE JSON válido (sin markdown):
           parsed = ytVisRes.parsed;
           analyzedBy = `gemini:${ytVisRes.model}`;
           visualAnalyzed = true;
+          if (!fullTranscript && typeof parsed.transcript === 'string' && parsed.transcript.trim().length > 20) {
+            fullTranscript = parsed.transcript.trim();
+          }
         } else {
           // C. Respaldo rápido garantizado antes de los 60s de Vercel con subtítulos, descripción y búsqueda
           const durationMin = ytMeta.lengthSeconds > 0 ? Math.round(ytMeta.lengthSeconds / 60) : 0;
@@ -2387,7 +2499,7 @@ Devuelve ÚNICAMENTE JSON válido (sin markdown):
             throw new Error('No se pudo acceder al video de YouTube (puede ser privado, restringido o demasiado largo para carga directa). Si tienes el PDF o subtítulos, súbelos aquí.');
           }
 
-          rawFallbackText = combinedYt.slice(0, 14000);
+          rawFallbackText = combinedYt.slice(0, 45000);
           if (getRemMs() >= 6500) {
             try {
               const txtRes = await analyzeTextStructured(
@@ -2403,14 +2515,14 @@ Devuelve ÚNICAMENTE JSON válido (sin markdown):
           visualAnalyzed = false;
         }
       } else {
-        // Enlace web o PDF/Imagen remoto (incluye enlaces compartidos de Google Drive)
+        // Enlace web, PDF/Imagen o Video directo remoto (incluye enlaces públicos de Google Drive)
         const fetchUrl = this._normalizeRemoteDownloadUrl(cleanUrl);
         const c = new AbortController();
-        const t = setTimeout(() => c.abort(), 12000);
+        const t = setTimeout(() => c.abort(), 22000);
         const resp = await fetch(fetchUrl, {
           headers: {
             'User-Agent': 'Mozilla/5.0 (compatible; ProActurAI/1.0)',
-            'Accept': 'application/pdf,image/*,text/html,text/plain,*/*'
+            'Accept': 'application/pdf,video/*,image/*,text/html,text/plain,*/*'
           },
           signal: c.signal
         }).finally(() => clearTimeout(t));
@@ -2420,15 +2532,70 @@ Devuelve ÚNICAMENTE JSON válido (sin markdown):
         }
 
         const cType = (resp.headers.get('content-type') || '').toLowerCase();
+        const contentDisp = resp.headers.get('content-disposition') || '';
+        const dispMatch = contentDisp.match(/filename\*?=(?:UTF-8''|")?([^";\r\n"]+)/i);
+        if (dispMatch?.[1]) {
+          try {
+            const decodedName = decodeURIComponent(dispMatch[1].trim());
+            if (decodedName) finalTitle = decodedName;
+          } catch (_) {}
+        }
+
         const arrBuf = await resp.arrayBuffer();
         const remoteBuf = Buffer.from(arrBuf);
         finalSize = remoteBuf.length;
 
         const isPdfMagic = remoteBuf.slice(0, 5).toString('utf8') === '%PDF-';
-        const isRemotePdf = cType.includes('application/pdf') || isPdfMagic || /\.pdf(?:\?|$)/i.test(cleanUrl);
-        const isRemoteImage = cType.startsWith('image/') || /\.(png|jpe?g|webp)(?:\?|$)/i.test(cleanUrl);
+        const isMp4Magic = remoteBuf.length > 12 && remoteBuf.slice(4, 8).toString('ascii') === 'ftyp';
+        const isWebmMagic = remoteBuf.length > 4 && remoteBuf[0] === 0x1a && remoteBuf[1] === 0x45 && remoteBuf[2] === 0xdf && remoteBuf[3] === 0xa3;
+        const isRemoteVideo = cType.startsWith('video/') || /\.(mp4|webm|mov|m4v|mkv)(?:\?|$)/i.test(cleanUrl) || isMp4Magic || isWebmMagic;
+        const isRemotePdf = !isRemoteVideo && (cType.includes('application/pdf') || isPdfMagic || /\.pdf(?:\?|$)/i.test(cleanUrl));
+        const isRemoteImage = !isRemoteVideo && (cType.startsWith('image/') || /\.(png|jpe?g|webp)(?:\?|$)/i.test(cleanUrl));
 
-        if (isRemotePdf || isRemoteImage) {
+        if (isRemoteVideo) {
+          if (remoteBuf.length > 90 * 1024 * 1024) {
+            throw new Error('El video remoto supera 90 MB (límite de descarga en 60s). Súbelo a YouTube como "No listado" y pega el enlace de YouTube aquí para analizarlo sin límite de tamaño.');
+          }
+          kind = 'video';
+          finalMime = cType.startsWith('video/')
+            ? cType.split(';')[0]
+            : ((isWebmMagic || /\.webm(?:\?|$)/i.test(cleanUrl)) ? 'video/webm' : 'video/mp4');
+          try {
+            const urlPathName = decodeURIComponent(new URL(cleanUrl).pathname.split('/').pop() || '');
+            if (urlPathName && !/^(?:uc|view|download)$/i.test(urlPathName) && finalTitle === cleanUrl) {
+              finalTitle = urlPathName;
+            }
+          } catch (_) {}
+
+          if (remoteBuf.length <= 15 * 1024 * 1024) {
+            const visRes = await analyzeVisualBinary(remoteBuf, finalMime, finalTitle);
+            parsed = visRes?.parsed || null;
+            analyzedBy = visRes?.provider ? `${visRes.provider}:${visRes.model}` : (visRes?.model || null);
+            visualAnalyzed = visRes?.visualAnalyzed !== false && Boolean(parsed);
+          } else {
+            let uploadedFile = null;
+            try {
+              const uploadBudget = Math.min(20000, Math.max(8000, getRemMs() - 14000));
+              uploadedFile = await this._uploadBufferToGeminiFiles(remoteBuf, finalMime, finalTitle, uploadBudget);
+              const vidPrompt = buildVisualPrompt(`${finalMime}, "${finalTitle}"`);
+              const geminiBudget = Math.max(10000, getRemMs() - 1500);
+              const vidRes = await this._callGeminiMultimodalJson(
+                [{ text: vidPrompt }, { fileData: { mimeType: uploadedFile.mimeType || finalMime, fileUri: uploadedFile.uri } }],
+                geminiBudget,
+                { maxModels: 2, perModelTimeoutMs: Math.min(20000, geminiBudget), strictMaxModels: true }
+              );
+              parsed = vidRes?.parsed || null;
+              analyzedBy = vidRes?.model ? `gemini:${vidRes.model}` : null;
+              visualAnalyzed = Boolean(parsed);
+            } finally {
+              if (uploadedFile?.name) this._deleteGeminiFile(uploadedFile.name);
+            }
+          }
+
+          if (typeof parsed?.transcript === 'string' && parsed.transcript.trim().length > 20) {
+            fullTranscript = parsed.transcript.trim();
+          }
+        } else if (isRemotePdf || isRemoteImage) {
           if (remoteBuf.length > 15 * 1024 * 1024) {
             throw new Error('El PDF/imagen remoto supera los 15 MB permitidos para análisis directo.');
           }
@@ -2470,6 +2637,8 @@ Devuelve ÚNICAMENTE JSON válido (sin markdown):
     const resolvedTitle = (parsed?.title && typeof parsed.title === 'string' && parsed.title.trim())
       ? parsed.title.trim().slice(0, 140)
       : String(finalTitle).slice(0, 140);
+    const cleanedTranscript = fullTranscript ? String(fullTranscript).trim().slice(0, 180000) : '';
+    const transcriptWords = cleanedTranscript ? cleanedTranscript.split(/\s+/).filter(Boolean).length : 0;
 
     return {
       id: `mat_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
@@ -2488,8 +2657,10 @@ Devuelve ÚNICAMENTE JSON válido (sin markdown):
         ? parsed.visualInsights.filter(Boolean).map(v => String(v).trim()).slice(0, 12)
         : [],
       extractedContent: (parsed?.extractedContent && typeof parsed.extractedContent === 'string')
-        ? parsed.extractedContent.trim().slice(0, 22000)
-        : rawFallbackText.slice(0, 22000)
+        ? parsed.extractedContent.trim().slice(0, 120000)
+        : rawFallbackText.slice(0, 120000),
+      transcript: cleanedTranscript,
+      transcriptWords
     };
   }
 
@@ -2533,18 +2704,20 @@ Devuelve ÚNICAMENTE JSON válido (sin markdown):
     const rawTranscript = typeof meeting.transcript === 'string' ? meeting.transcript : '';
     const cleanedTranscript = this.collapseWhisperLoops(this.normalizeDomainTerminology(rawTranscript.trim()));
     const userNotes = typeof meeting.userNotes === 'string' ? meeting.userNotes.trim() : '';
-    const baseSummary = typeof meeting.summary === 'string' ? meeting.summary.trim() : '';
+    const isMetaFailureText = (txt) => /fallos\s+en\s+transcripci[oó]n|bucles\s+fon[eé]ticos|alucinaciones\s+de\s+whisper|audio\s+distorsionado/i.test(String(txt || ''));
+    const baseSummary = !isMetaFailureText(meeting.summary) && typeof meeting.summary === 'string' ? meeting.summary.trim() : '';
+    const cleanSeedTitle = !isMetaFailureText(meeting.title) ? (meeting.title || '') : '';
 
     if (cleanedTranscript.length < 40 && userNotes.length < 20 && baseSummary.length < 20) {
       throw new Error('La reunión no tiene suficiente transcripción o resumen para ejecutar la 3ª comprobación.');
     }
 
-    // Pasadas 1 + 2 sobre la transcripción ya saneada
+    // Pasadas 1 + 2 sobre la transcripción ya saneada (si el título/resumen previo era meta-fallo ASR, regenerar desde cero)
     const pass12Budget = Math.min(22000, Math.max(9000, Math.floor(timeBudgetMs * 0.45)));
     const pass12Result = await this.auditAndRefineMeeting({
       draft: {
-        title: meeting.title || '',
-        summary: meeting.summary || '',
+        title: cleanSeedTitle,
+        summary: baseSummary,
         keyTopics: Array.isArray(meeting.keyTopics) ? meeting.keyTopics : [],
         keyDecisions: Array.isArray(meeting.keyDecisions) ? meeting.keyDecisions : [],
         actionItems: Array.isArray(meeting.actionItems) ? meeting.actionItems : [],
@@ -2552,14 +2725,14 @@ Devuelve ÚNICAMENTE JSON válido (sin markdown):
       },
       transcript: cleanedTranscript,
       userNotes,
-      meetingTitle: meeting.title || '',
+      meetingTitle: cleanSeedTitle,
       timeBudgetMs: pass12Budget
     });
 
     let workingTranscript = pass12Result.transcript || cleanedTranscript || rawTranscript;
-    let finalTitle = (pass12Result.title && !this.isGenericTitle(pass12Result.title))
+    let finalTitle = (pass12Result.title && !this.isGenericTitle(pass12Result.title) && !isMetaFailureText(pass12Result.title))
       ? pass12Result.title
-      : (meeting.title || 'Reunión Auditada');
+      : (cleanSeedTitle || 'Sesión Técnica Auditada');
     let finalSummary = pass12Result.summary || baseSummary;
     let finalTopics = Array.isArray(pass12Result.keyTopics) ? pass12Result.keyTopics : (meeting.keyTopics || []);
     let finalDecisions = Array.isArray(pass12Result.keyDecisions) ? pass12Result.keyDecisions : (meeting.keyDecisions || []);
@@ -2594,10 +2767,11 @@ ${scopedTranscript}
 """
 
 INSTRUCCIONES DE PASADA 3 (CRÍTICAS):
-1. CORRECCIÓN FONÉTICA ASR: Detecta posibles términos técnicos, protocolos, marcas, modelos o acrónimos mal transcritos por audio (ej. BILAM->VLAN, IGNP->IGMP, Egoiyu->ONU, Wai-Mashar->Wireshark, XJS-PON->XGS-PON, DFCB6->DHCPv6, etc.) SOLO si el contexto los respalda claramente. Lístalos en "asrCorrections".
-2. VERIFICACIÓN FÁCTICA Y WEB: Contrasta afirmaciones técnicas, normas, protocolos, capacidades de equipos, precios o fechas clave contra tu conocimiento y búsqueda web. Indica en "verifiedFacts" cuáles quedan confirmados, corregidos o inciertos.
-3. DETECCIÓN DE RUIDO RESIDUAL: Si ves fragmentos incoherentes, cortes de micrófono o repeticiones ASR que no deben convertirse en acuerdos, repórtalos en "noiseWarnings" y asegúrate de que NO estén en decisiones ni tareas.
-4. MINUTA DEFINITIVA EN ESPAÑOL: Mejora "summary", "keyTopics", "keyDecisions", "actionItems" y "proactiveAdvice" manteniendo FIDELIDAD ABSOLUTA a lo hablado (cero invenciones).
+1. FOCO EN EL CONTENIDO REAL (NUNCA META-INFORME ASR): Ignora quejas del micrófono, bucles y menciones aisladas sin relación con el tema principal (como 1-2 menciones o ruido de HikCentral/iVMS en una capacitación de redes/GPON/OLT). PROHIBIDO titular o resumir la sesión como "Fallos de transcripción ASR" o "Audio distorsionado" si existe contenido técnico o de negocio real.
+2. CORRECCIÓN FONÉTICA ASR: Detecta posibles términos técnicos, protocolos, marcas, modelos o acrónimos mal transcritos por audio (ej. BILAM->VLAN, IGNP->IGMP, Egoiyu->ONU, Wai-Mashar->Wireshark, XJS-PON->XGS-PON, DFCB6->DHCPv6, etc.) SOLO si el contexto real de la sesión los respalda. Lístalos en "asrCorrections".
+3. VERIFICACIÓN FÁCTICA Y WEB: Contrasta ÚNICAMENTE afirmaciones técnicas reales enseñadas en el tema principal (normas, protocolos, capacidades de equipos, flujos). PROHIBIDO validar listas filtradas o poner "audio distorsionado" en "verifiedFacts".
+4. DETECCIÓN DE RUIDO RESIDUAL: Si ves fragmentos incoherentes o quejas de grabación, repórtalos brevemente en "noiseWarnings" y asegúrate de que NO entren al título, resumen, decisiones ni tareas.
+5. MINUTA DEFINITIVA EN ESPAÑOL: Entrega en "keyDecisions" acuerdos reales O reglas técnicas, criterios y conclusiones clave enseñadas; y en "actionItems" compromisos O procedimientos prácticos, pasos de configuración y validaciones técnicas recomendadas. Cero invenciones.
 
 Responde ÚNICAMENTE con un objeto JSON válido (sin markdown):
 {
@@ -3326,7 +3500,7 @@ Responde ÚNICAMENTE con un objeto JSON válido (sin markdown):
         : '';
       const materialsBlock = this._formatSupportMaterialsContext(
         m.supportMaterials || [],
-        maxTotalTranscriptChars >= 100000 ? 8000 : 2000
+        maxTotalTranscriptChars >= 100000 ? 24000 : 5000
       );
 
       return [

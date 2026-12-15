@@ -112,18 +112,32 @@ function appendTranscriptSafely(base, delta) {
   return `${b} ${d}`.trim();
 }
 
-// Genera un archivo WAV RIFF PCM 16-bit mono estándar a partir de muestras float (-1.0 a 1.0)
+// Genera un archivo WAV RIFF PCM 16-bit mono estándar eliminando DC offset y sin sobre-amplificar ruido
 function encodePcmToWav(samples, sampleRate = 16000, opts = {}) {
   const { normalize = true } = opts || {};
+  let mean = 0;
   let gain = 1.0;
-  if (normalize && samples.length > 0) {
-    let peak = 0;
+  if (samples.length > 0) {
+    let sum = 0;
     for (let i = 0; i < samples.length; i++) {
-      const a = Math.abs(samples[i]);
-      if (a > peak) peak = a;
+      sum += samples[i];
     }
-    if (peak >= 0.006) {
-      gain = Math.min(4.5, Math.max(1.0, 0.72 / peak));
+    mean = sum / samples.length;
+
+    if (normalize) {
+      let peak = 0;
+      let sumSq = 0;
+      for (let i = 0; i < samples.length; i++) {
+        const ac = samples[i] - mean;
+        const a = Math.abs(ac);
+        if (a > peak) peak = a;
+        sumSq += ac * ac;
+      }
+      const rms = Math.sqrt(sumSq / samples.length);
+      // Solo aplicar ganancia suave (máx 2.2x) cuando haya voz real para no amplificar estática ni ruido ambiente
+      if (rms >= 0.005 && peak >= 0.025) {
+        gain = Math.min(2.2, Math.max(1.0, 0.65 / peak));
+      }
     }
   }
 
@@ -149,11 +163,11 @@ function encodePcmToWav(samples, sampleRate = 16000, opts = {}) {
   view.setUint32(36, 0x64617461, false); // "data"
   view.setUint32(40, samples.length * 2, true);
 
-  // Muestras PCM 16-bit con limitador suave (soft-knee tanh) sin recorte duro
+  // Muestras PCM 16-bit centradas (sin DC offset) con limitador suave (soft-knee tanh)
   const normTanh = Math.tanh(1.1);
   let offset = 44;
   for (let i = 0; i < samples.length; i++) {
-    let s = samples[i] * gain;
+    let s = (samples[i] - mean) * gain;
     if (Math.abs(s) > 0.85) {
       s = Math.tanh(s * 1.1) / normTanh;
     }
@@ -328,7 +342,7 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
     }
   }, [isRecording, recordingTime, audioLevel, liveDecisions.length, liveActionItems.length, meetingTitle]);
 
-  // 1. Auto-reanudación inmediata tras refresco o recuperación de sesión del mismo día
+  // 1. Detección no intrusiva al abrir/refrescar: mostrar banner explícito sin secuestrar la pantalla
   useEffect(() => {
     const attemptAutoResume = async () => {
       let localBackup = null;
@@ -339,21 +353,14 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
 
       const res = await checkUnfinalizedRecording().catch(() => ({ hasUnfinalized: false }));
       const snap = res?.snapshot || localBackup;
-      const lastActiveTime = Number(snap?.updatedAt || res?.meta?.startTime || 0);
       const hasContent = Boolean(snap && ((snap.transcript || '').trim().length > 20 || (snap.summary || '').trim().length > 20));
-      const isSameDaySession = lastActiveTime > 0 && (Date.now() - lastActiveTime < 12 * 3600 * 1000);
 
-      if ((res?.hasUnfinalized || hasContent) && isSameDaySession && !autoResumeTriggeredRef.current && !isRecordingRef.current && audioSourceRef.current === 'mic') {
-        autoResumeTriggeredRef.current = true;
-        handleResumeUnfinalized();
-        return;
-      }
-
-      if (res && res.hasUnfinalized) {
+      if (res?.hasUnfinalized || hasContent) {
         setHasRecoverableAudio(true);
-        const mins = res.snapshot?.transcript
-          ? `${res.snapshot.transcript.split(/\s+/).filter(Boolean).length} palabras`
-          : `${res.chunkCount} segundos de audio`;
+        const words = (snap?.transcript || '').split(/\s+/).filter(Boolean).length;
+        const mins = words > 0
+          ? `${words} palabras`
+          : `${res?.chunkCount || 0} segundos de audio`;
         setRecoverableSeconds(mins);
       }
     };
@@ -2358,9 +2365,13 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
                   </button>
                 ))}
               </div>
-              {(audioSource === 'system' || audioSource === 'both') && (
+              {(audioSource === 'system' || audioSource === 'both') ? (
                 <p className="w-full text-[10px] text-cyan-300/80 leading-snug">
                   Para Zoom/Teams de escritorio: elige &quot;Toda la pantalla&quot; y marca la casilla &quot;Compartir audio del sistema&quot;.
+                </p>
+              ) : !isMobileDevice() && (
+                <p className="w-full text-[10px] text-slate-400 leading-snug">
+                  Para grabar Zoom/Teams sin eco ni distorsión de parlantes, selecciona <strong className="text-cyan-300">🖥️ Sistema / Pestaña</strong> → &quot;Toda la pantalla&quot; → marcar &quot;Compartir audio del sistema&quot;.
                 </p>
               )}
             </div>
@@ -3101,9 +3112,13 @@ export default function AudioRecorder({ onMeetingProcessed, onRecordingStatusCha
                   </div>
                 </div>
               </div>
-              {(audioSource === 'system' || audioSource === 'both') && (
+              {(audioSource === 'system' || audioSource === 'both') ? (
                 <p className="w-full text-[10px] text-cyan-300/80 leading-snug">
                   Para Zoom/Teams de escritorio: elige &quot;Toda la pantalla&quot; y marca la casilla &quot;Compartir audio del sistema&quot;.
+                </p>
+              ) : !isMobileDevice() && (
+                <p className="w-full text-[10px] text-slate-400 leading-snug">
+                  Para grabar Zoom/Teams sin eco ni distorsión de parlantes, selecciona <strong className="text-cyan-300">🖥️ Sistema / Pestaña</strong> → &quot;Toda la pantalla&quot; → marcar &quot;Compartir audio del sistema&quot;.
                 </p>
               )}
             </div>
