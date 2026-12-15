@@ -4312,7 +4312,8 @@ ESTÁNDAR OBLIGATORIO DE EXCELENCIA (PRIMER NIVEL MUNDIAL):
     relatedMeetingsContext = '',
     researchDossier = '',
     history = [],
-    maxTranscriptChars = 55000
+    maxTranscriptChars = 55000,
+    maxMaterialsChars = null
   }) {
     const cleanTopics = this.mergeUniqueStrings([], keyTopics, 18);
     const cleanDecisions = this.mergeUniqueStrings([], keyDecisions, 18);
@@ -4327,9 +4328,13 @@ ESTÁNDAR OBLIGATORIO DE EXCELENCIA (PRIMER NIVEL MUNDIAL):
     const adviceStr = cleanAdvice.map(a => `- ${a}`).join('\n');
     const cleanSessionTranscript = this.collapseWhisperLoops(this.normalizeDomainTerminology((transcript || '').trim()));
     const transcriptContext = this.buildSmartTranscriptContext(cleanSessionTranscript, question, maxTranscriptChars);
+    const materialsBudget = maxMaterialsChars !== null && maxMaterialsChars !== undefined
+      ? maxMaterialsChars
+      : (maxTranscriptChars >= 100000 ? 45000 : 12000);
     const materialsContext = this._formatSupportMaterialsContext(
       supportMaterials,
-      maxTranscriptChars >= 100000 ? 45000 : 12000
+      materialsBudget,
+      question
     );
     const recentHistory = (Array.isArray(history) ? history : [])
       .slice(-6)
@@ -4544,14 +4549,14 @@ INSTRUCCIONES:
       if (remainingMs < 3500) break;
 
       const { provider, model, name, allowSearch } = item;
-      if (provider === 'gemini' && hasNonGemini && remainingMs <= geminiReserveMs) {
+      if (provider === 'gemini' && hasNonGemini && (remainingMs - geminiReserveMs) < 3500) {
         continue;
       }
 
       const callStart = Date.now();
       try {
         if (provider === 'gemini' && config.GEMINI_API_KEY) {
-          const geminiTimeout = Math.min(14500, Math.max(5500, remainingMs - geminiReserveMs));
+          const geminiTimeout = Math.min(14000, Math.max(3500, remainingMs - geminiReserveMs));
           try {
             const res = await this.callGeminiText(prompt, '', model, {
               useGoogleSearch: Boolean(allowSearch),
@@ -4575,7 +4580,7 @@ INSTRUCCIONES:
               console.warn(`[LongContext AI] Reintentando ${name} sin google_search:`, gErr.message);
               const resPlain = await this.callGeminiText(prompt, '', model, {
                 useGoogleSearch: false,
-                timeoutMs: Math.min(12000, Math.max(4500, remAfter - geminiReserveMs)),
+                timeoutMs: Math.min(12000, Math.max(3500, remAfter - geminiReserveMs)),
                 returnMeta: true
               });
               if (resPlain?.text) {
@@ -4594,8 +4599,9 @@ INSTRUCCIONES:
           }
         } else if (provider === 'groq' && config.GROQ_API_KEY) {
           const web = await getWebSupplement();
+          if (getRemainingMs() < 3500) break;
           const groqPrompt = buildGroqSafePrompt(groqOrSmallPrompt, web.contextText);
-          const groqTimeout = Math.min(16000, Math.max(5000, getRemainingMs() - 1000));
+          const groqTimeout = Math.min(14000, Math.max(2500, getRemainingMs() - 1200));
           const ans = await this.callGroq(
             groqPrompt,
             'Eres un asistente ejecutivo y técnico de primer nivel mundial. Analiza las transcripciones con máximo rigor, jamás inventes citas, y usa el dossier web para dar siempre la mejor respuesta fundamentada.',
@@ -4614,10 +4620,11 @@ INSTRUCCIONES:
           }
         } else if (provider === 'cerebras' && config.CEREBRAS_API_KEY) {
           const web = await getWebSupplement();
+          if (getRemainingMs() < 3500) break;
           const nonGroqPrompt = web.contextText && ((groqOrSmallPrompt.length + web.contextText.length) <= 60000)
             ? `${groqOrSmallPrompt}${web.contextText}`
             : groqOrSmallPrompt.slice(0, 60000);
-          const cerTimeout = Math.min(14000, Math.max(5000, getRemainingMs() - 1000));
+          const cerTimeout = Math.min(14000, Math.max(2500, getRemainingMs() - 1200));
           const ans = await this.callCerebras(
             nonGroqPrompt,
             'Eres un asistente ejecutivo y técnico de primer nivel mundial. Analiza las transcripciones con máximo rigor, jamás inventes citas, y usa el dossier web para dar siempre la mejor respuesta fundamentada.',
@@ -4636,10 +4643,11 @@ INSTRUCCIONES:
           }
         } else if (provider === 'openrouter' && config.OPENROUTER_API_KEY) {
           const web = await getWebSupplement();
+          if (getRemainingMs() < 3500) break;
           const nonGroqPrompt = web.contextText && ((groqOrSmallPrompt.length + web.contextText.length) <= 60000)
             ? `${groqOrSmallPrompt}${web.contextText}`
             : groqOrSmallPrompt.slice(0, 60000);
-          const orTimeout = Math.min(16000, Math.max(5000, getRemainingMs() - 1000));
+          const orTimeout = Math.min(14000, Math.max(2500, getRemainingMs() - 1200));
           const ans = await this.callOpenRouter(
             nonGroqPrompt,
             'Eres un asistente ejecutivo y técnico de primer nivel mundial. Analiza las transcripciones con máximo rigor, jamás inventes citas, y usa el dossier web para dar siempre la mejor respuesta fundamentada.',
@@ -4669,15 +4677,16 @@ INSTRUCCIONES:
     return await wrapResult(fallbackText, { model: 'fallback', provider: 'local', grounded: false, sources: [] });
   }
 
-  async askMeeting(question, meeting, history = [], otherMeetings = []) {
+  async askMeeting(question, meeting, history = [], otherMeetings = [], options = {}) {
     if (!meeting) throw new Error('Se requiere información de la reunión');
 
     const startedAt = Date.now();
+    const totalBudgetMs = Math.max(10000, Number(options?.timeBudgetMs) || 40000);
     const title = meeting.title || 'Reunión sin título';
     const date = meeting.createdAt || meeting.date || 'Fecha no registrada';
     const summary = meeting.summary || 'Sin resumen registrado';
 
-    // Cruce automático con otras sesiones del historial si la pregunta toca temas mejor cubiertos en otra grabación
+    // Cruce automático con otras sesiones del historial si la pregunta toca temas de otras grabaciones (hasta 5)
     let matchedOthers = [];
     if (Array.isArray(otherMeetings) && otherMeetings.length > 0) {
       const candidates = otherMeetings.filter(m =>
@@ -4690,12 +4699,12 @@ INSTRUCCIONES:
         const currentKwScore = currentRanked?.keywordScore || 0;
         const rankedOthers = this._rankMeetingsForQuestion(candidates, question, history);
         matchedOthers = rankedOthers
-          .filter(r => r.keywordScore >= 14 && (r.keywordScore > currentKwScore * 1.35 || currentKwScore < 18))
-          .slice(0, 2);
+          .filter(r => r.keywordScore >= 18 && (r.score >= 180 || r.keywordScore >= 24 || r.keywordScore > currentKwScore * 1.35 || currentKwScore < 18))
+          .slice(0, 5);
       }
     }
 
-    const buildRelatedCtx = (maxPerMeeting) => {
+    const buildRelatedCtx = (maxPerMeeting, maxMatPerMeeting = 4000) => {
       if (matchedOthers.length === 0) return '';
       return matchedOthers.map(r => {
         const m = r.meeting;
@@ -4705,7 +4714,7 @@ INSTRUCCIONES:
         const excerpt = r.cleanTranscript
           ? this.buildSmartTranscriptContext(r.cleanTranscript, question, maxPerMeeting)
           : '';
-        const matCtx = this._formatSupportMaterialsContext(m.supportMaterials || [], Math.floor(maxPerMeeting * 0.45));
+        const matCtx = this._formatSupportMaterialsContext(m.supportMaterials || [], maxMatPerMeeting, question);
         return [
           `--- OTRA SESIÓN: "${m.title || 'Reunión'}" | Fecha: ${r.dateInfo.formatted} ---`,
           m.summary ? `Resumen: ${m.summary}` : '',
@@ -4719,7 +4728,7 @@ INSTRUCCIONES:
     const matNames = Array.isArray(meeting.supportMaterials) && meeting.supportMaterials.length > 0
       ? `Materiales: ${meeting.supportMaterials.map(sm => sm.title).filter(Boolean).join(', ')}`
       : '';
-    const contextBrief = `Sesión: "${title}" (${date})\nTemas: ${(meeting.keyTopics || []).join(', ')}\nResumen: ${summary}\n${matNames}\nExtracto: ${this.buildSmartTranscriptContext(meeting.transcript || '', question, 1800)}`;
+    const contextBrief = `Sesión: "${title}" (${date})\nTemas: ${(meeting.keyTopics || []).join(', ')}\nResumen: ${summary}\n${matNames}\nExtracto: ${this.buildSmartTranscriptContext(meeting.transcript || '', question, 1400)}`;
 
     const baseArgs = {
       mode: 'archive',
@@ -4738,26 +4747,37 @@ INSTRUCCIONES:
 
     const fullPrompt = this._buildSessionQueryPrompt({
       ...baseArgs,
-      relatedMeetingsContext: buildRelatedCtx(10000),
-      maxTranscriptChars: 240000
+      relatedMeetingsContext: buildRelatedCtx(8000, 10000),
+      maxTranscriptChars: 110000,
+      maxMaterialsChars: 35000
     });
     const compactPrompt = this._buildSessionQueryPrompt({
       ...baseArgs,
-      relatedMeetingsContext: buildRelatedCtx(4000),
-      maxTranscriptChars: 32000
+      relatedMeetingsContext: buildRelatedCtx(3000, 4000),
+      maxTranscriptChars: 16000,
+      maxMaterialsChars: 10000
     });
+    const groqPrompt = this._buildSessionQueryPrompt({
+      ...baseArgs,
+      relatedMeetingsContext: buildRelatedCtx(1200, 2200),
+      maxTranscriptChars: 4500,
+      maxMaterialsChars: 4500
+    });
+
+    const remainingForQuery = Math.max(10000, totalBudgetMs - (Date.now() - startedAt));
 
     return await this._runLongContextQuery(
       fullPrompt,
       `He revisado el registro de "${title}". Sobre tu consulta: ${summary}`,
       compactPrompt,
       {
+        ultraCompactPrompt: groqPrompt,
         useGoogleSearch: true,
         preferWebSearch: true,
         webSearchQuery: question,
         researchContextBrief: contextBrief,
         returnMeta: true,
-        timeBudgetMs: 42000
+        timeBudgetMs: remainingForQuery
       }
     );
   }
@@ -5230,7 +5250,6 @@ REGLAS CRÍTICAS DE EXCELENCIA:
         body: JSON.stringify(reqBody),
         signal: controller.signal
       });
-      clearTimeout(timer);
 
       if (!res.ok) {
         const errText = await res.text();
@@ -5239,9 +5258,8 @@ REGLAS CRÍTICAS DE EXCELENCIA:
 
       const data = await res.json();
       return data.choices?.[0]?.message?.content?.trim() || null;
-    } catch (err) {
+    } finally {
       clearTimeout(timer);
-      throw err;
     }
   }
 
@@ -5283,7 +5301,6 @@ REGLAS CRÍTICAS DE EXCELENCIA:
         body: JSON.stringify(body),
         signal: controller.signal
       });
-      clearTimeout(timer);
 
       if (!res.ok) {
         const errText = await res.text();
@@ -5319,9 +5336,8 @@ REGLAS CRÍTICAS DE EXCELENCIA:
         grounded: Boolean(sources.length > 0 || (Array.isArray(groundingMeta?.webSearchQueries) && groundingMeta.webSearchQueries.length > 0)),
         sources
       };
-    } catch (err) {
+    } finally {
       clearTimeout(timer);
-      throw err;
     }
   }
 
@@ -5351,7 +5367,6 @@ REGLAS CRÍTICAS DE EXCELENCIA:
         }),
         signal: controller.signal
       });
-      clearTimeout(timer);
 
       if (!res.ok) {
         const errText = await res.text();
@@ -5360,9 +5375,8 @@ REGLAS CRÍTICAS DE EXCELENCIA:
 
       const data = await res.json();
       return data.choices?.[0]?.message?.content?.trim() || null;
-    } catch (err) {
+    } finally {
       clearTimeout(timer);
-      throw err;
     }
   }
 
@@ -5394,7 +5408,6 @@ REGLAS CRÍTICAS DE EXCELENCIA:
         }),
         signal: controller.signal
       });
-      clearTimeout(timer);
 
       if (!res.ok) {
         const errText = await res.text();
@@ -5403,9 +5416,8 @@ REGLAS CRÍTICAS DE EXCELENCIA:
 
       const data = await res.json();
       return data.choices?.[0]?.message?.content?.trim() || null;
-    } catch (err) {
+    } finally {
       clearTimeout(timer);
-      throw err;
     }
   }
 }

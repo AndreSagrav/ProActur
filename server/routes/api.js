@@ -798,6 +798,7 @@ router.post('/notion/test', async (req, res) => {
 
 // Consulta al Segundo Cerebro (Cross-meeting & Notebook Chat)
 router.post('/second-brain/ask', async (req, res) => {
+  const reqStartedAt = Date.now();
   try {
     const { question, history } = req.body;
     if (!question || !question.trim()) {
@@ -812,11 +813,12 @@ router.post('/second-brain/ask', async (req, res) => {
       console.warn('[SecondBrain] Error cargando notas para contexto:', e.message);
     }
 
+    const remainingBudgetMs = Math.max(12000, 44000 - (Date.now() - reqStartedAt));
     const result = await aiService.askSecondBrain(question, allMeetings, allNotes, {
       history: Array.isArray(history) ? history : [],
       returnMeta: true,
       persona: 'second_brain',
-      timeBudgetMs: 44000
+      timeBudgetMs: remainingBudgetMs
     });
     const answer = typeof result === 'string' ? result : result?.answer;
 
@@ -1034,6 +1036,7 @@ router.patch('/notes/:id/favorite', async (req, res) => {
 
 // Preguntar a la IA sobre una reunión específica
 router.post('/meetings/:id/ask', async (req, res) => {
+  const reqStartedAt = Date.now();
   try {
     const { question, meetingData, history } = req.body;
     if (!question || !question.trim()) {
@@ -1050,7 +1053,10 @@ router.post('/meetings/:id/ask', async (req, res) => {
     }
 
     const allMeetings = await storageService.getAllMeetings().catch(() => []);
-    const result = await aiService.askMeeting(question, meeting, history || [], allMeetings);
+    const remainingBudgetMs = Math.max(12000, 44000 - (Date.now() - reqStartedAt));
+    const result = await aiService.askMeeting(question, meeting, history || [], allMeetings, {
+      timeBudgetMs: remainingBudgetMs
+    });
     const answer = typeof result === 'string' ? result : result?.answer;
     res.json({
       question,

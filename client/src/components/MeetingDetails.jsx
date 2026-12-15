@@ -16,7 +16,7 @@ async function parseJsonSafe(res) {
     return JSON.parse(text);
   } catch (_) {
     if (res.status === 504 || /FUNCTION_INVOCATION_TIMEOUT|timeout/i.test(text)) {
-      throw new Error('El servidor agotó el tiempo límite (60s) procesando este archivo/video. Intenta de nuevo.');
+      throw new Error('El servidor agotó el tiempo límite (60s) procesando esta solicitud. Intenta de nuevo.');
     }
     throw new Error(`Respuesta inválida del servidor (HTTP ${res.status}): ${text.slice(0, 140)}`);
   }
