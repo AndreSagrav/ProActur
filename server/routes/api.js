@@ -1405,7 +1405,7 @@ router.delete('/meetings/:id/materials/:materialId', async (req, res) => {
   }
 });
 
-// Usar la transcripción extraída de un video/material como transcripción principal de la sesión
+// Reparar sesión completa en 1 clic a partir de un video/material: reemplaza transcripción, regenera minuta y recalcula coincidencias
 router.post('/meetings/:id/materials/:materialId/apply-transcript', async (req, res) => {
   try {
     const meeting = await storageService.getMeetingById(req.params.id);
@@ -1419,18 +1419,128 @@ router.post('/meetings/:id/materials/:materialId/apply-transcript', async (req, 
       return res.status(404).json({ error: 'Material no encontrado en esta sesión' });
     }
 
-    const sourceTranscript = String(mat.transcript || mat.extractedContent || '').trim();
-    if (sourceTranscript.length < 30) {
-      return res.status(400).json({ error: 'Este material no contiene una transcripción utilizable.' });
+    const primaryTranscript = String(mat.transcript || '').trim();
+    const fallbackContent = [
+      mat.title ? `Título del material: ${mat.title}` : '',
+      mat.summary || '',
+      Array.isArray(mat.visualInsights) && mat.visualInsights.length > 0
+        ? `Hallazgos visuales:\n- ${mat.visualInsights.join('\n- ')}`
+        : '',
+      mat.extractedContent || ''
+    ].filter(Boolean).join('\n\n').trim();
+
+    const cleanTranscript = primaryTranscript.length >= 60 ? primaryTranscript : fallbackContent;
+    if (cleanTranscript.length < 30) {
+      return res.status(400).json({ error: 'Este material no contiene suficiente transcripción o contenido para reparar la sesión.' });
     }
 
-    const updated = await storageService.updateMeeting(meeting.id, {
-      transcript: sourceTranscript
+    const otherMaterialsBlock = existing
+      .filter(m => m && m.id !== mat.id)
+      .map(m => [
+        m.title ? `Documento de apoyo: ${m.title}` : '',
+        m.summary || '',
+        Array.isArray(m.visualInsights) && m.visualInsights.length > 0 ? m.visualInsights.slice(0, 6).join('; ') : '',
+        String(m.extractedContent || '').slice(0, 5000)
+      ].filter(Boolean).join('\n'))
+      .filter(Boolean)
+      .join('\n\n---\n\n')
+      .slice(0, 15000);
+
+    const repairInput = otherMaterialsBlock
+      ? `${cleanTranscript.slice(0, 45000)}\n\nMATERIAL DE APOYO ADICIONAL EN ESTA SESIÓN:\n${otherMaterialsBlock}`
+      : cleanTranscript.slice(0, 45000);
+
+    let processed = null;
+    try {
+      processed = await aiService.processMeeting({
+        rawText: repairInput,
+        meetingTitle: null
+      });
+    } catch (procErr) {
+      console.warn('[Repair Session processMeeting Warn]:', procErr?.message || procErr);
+    }
+
+    const rawProcessedTitle = String(processed?.title || '').trim();
+    const nextTitle = (rawProcessedTitle && !aiService.isGenericTitle(rawProcessedTitle))
+      ? rawProcessedTitle
+      : (String(mat.title || '').trim() || 'Sesión Reparada');
+    const nextSummary = String(processed?.summary || mat.summary || 'Sesión reconstruida a partir del material adjunto.').trim();
+    const nextKeyTopics = Array.isArray(processed?.keyTopics) && processed.keyTopics.length > 0
+      ? processed.keyTopics
+      : (Array.isArray(meeting.keyTopics) ? meeting.keyTopics : []);
+    const nextKeyDecisions = Array.isArray(processed?.keyDecisions) ? processed.keyDecisions : [];
+    const nextActionItems = Array.isArray(processed?.actionItems) ? processed.actionItems : [];
+    const nextProactiveAdvice = Array.isArray(processed?.proactiveAdvice) ? processed.proactiveAdvice : [];
+    const nextSessionType = aiService.classifySessionType({
+      title: nextTitle,
+      summary: nextSummary,
+      keyTopics: nextKeyTopics,
+      transcript: cleanTranscript
     });
+
+    const tagSet = new Set((Array.isArray(meeting.tags) ? meeting.tags : []).filter(t => t !== 'verificada-3p'));
+    tagSet.add('material-visual');
+    tagSet.add('reparada-con-material');
+    if (Array.isArray(processed?.tags)) {
+      for (const t of processed.tags) {
+        if (typeof t === 'string' && t.trim()) tagSet.add(t.trim());
+      }
+    }
+
+    const nextTranscriptSample = cleanTranscript.length > 3600
+      ? `${cleanTranscript.slice(0, 1200)}\n...\n${cleanTranscript.slice(Math.floor(cleanTranscript.length / 2) - 600, Math.floor(cleanTranscript.length / 2) + 600)}\n...\n${cleanTranscript.slice(-1200)}`
+      : cleanTranscript;
+
+    const nextMeetingContext = {
+      title: nextTitle,
+      summary: nextSummary,
+      keyTopics: nextKeyTopics,
+      transcriptSample: nextTranscriptSample
+    };
+
+    const recomputedMaterials = existing.map((m) => {
+      if (!m) return m;
+      if (m.id === mat.id) {
+        return {
+          ...m,
+          recordingMatch: {
+            status: 'coincide',
+            score: 100,
+            reason: 'Sesión reparada y reconstruida directamente a partir de este material.',
+            matchedTopics: (nextKeyTopics || []).slice(0, 5),
+            missingOrMismatch: ''
+          }
+        };
+      }
+      return {
+        ...m,
+        recordingMatch: aiService._computeMaterialRecordingMatch(m, nextMeetingContext)
+      };
+    });
+
+    const updatePatch = {
+      title: nextTitle,
+      summary: nextSummary,
+      keyTopics: nextKeyTopics,
+      keyDecisions: nextKeyDecisions,
+      actionItems: nextActionItems,
+      proactiveAdvice: nextProactiveAdvice,
+      transcript: cleanTranscript,
+      sessionType: nextSessionType,
+      tags: Array.from(tagSet),
+      supportMaterials: recomputedMaterials,
+      qualityAudit: null
+    };
+
+    const updated = await storageService.updateMeeting(meeting.id, updatePatch);
+    if (updated) {
+      await syncMeetingTasks(updated).catch(() => {});
+    }
 
     res.json({
       success: true,
-      meeting: updated || { ...meeting, transcript: sourceTranscript }
+      repaired: true,
+      meeting: updated || { ...meeting, ...updatePatch }
     });
   } catch (err) {
     console.error('[Meeting Apply Material Transcript Error]:', err);

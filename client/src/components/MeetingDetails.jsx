@@ -129,6 +129,7 @@ export default function MeetingDetails({ meeting, onUpdateMeeting, onReplaceMeet
   const [uploadingMaterial, setUploadingMaterial] = useState(false);
   const [uploadProgressText, setUploadProgressText] = useState('');
   const [applyingTranscriptId, setApplyingTranscriptId] = useState(null);
+  const [repairSuccessMsg, setRepairSuccessMsg] = useState('');
   const [materialUrlInput, setMaterialUrlInput] = useState('');
   const [materialError, setMaterialError] = useState(null);
   const [expandedMaterialId, setExpandedMaterialId] = useState(null);
@@ -483,15 +484,24 @@ export default function MeetingDetails({ meeting, onUpdateMeeting, onReplaceMeet
     if (!meeting?.id || !materialId || applyingTranscriptId) return;
     setApplyingTranscriptId(materialId);
     setMaterialError(null);
+    setRepairSuccessMsg('');
     try {
       const res = await fetch(`${API}/api/meetings/${meeting.id}/materials/${materialId}/apply-transcript`, {
         method: 'POST'
       });
       const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-      if (data.meeting) onReplaceMeeting?.(data.meeting);
+      if (data.meeting) {
+        onReplaceMeeting?.(data.meeting);
+        setActionItems(dedupeActionItems(data.meeting.actionItems || []));
+      }
+      setReauditReport(null);
+      setShowAuditDetails(false);
+      setActiveSection('summary');
+      setRepairSuccessMsg('Sesión reparada con el material y coincidencias recalculadas.');
+      setTimeout(() => setRepairSuccessMsg(''), 5000);
     } catch (err) {
-      setMaterialError(err.message || 'No se pudo aplicar la transcripción del video.');
+      setMaterialError(err.message || 'No se pudo reparar la sesión con este material.');
     } finally {
       setApplyingTranscriptId(null);
     }
@@ -505,6 +515,7 @@ export default function MeetingDetails({ meeting, onUpdateMeeting, onReplaceMeet
     setEditingCategory(false);
     setShowActionsMenu(false);
     setShowAuditDetails(false);
+    setRepairSuccessMsg('');
     setMaterialError(null);
     setMaterialUrlInput('');
     setExpandedMaterialId(null);
@@ -811,6 +822,23 @@ export default function MeetingDetails({ meeting, onUpdateMeeting, onReplaceMeet
       {/* =================================================================== */}
       {activeSection === 'summary' && (
         <div className="space-y-4">
+          {repairSuccessMsg && (
+            <div className="bg-emerald-950/35 border border-emerald-500/35 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs text-emerald-200">
+              <div className="flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                <span>{repairSuccessMsg}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRepairSuccessMsg('')}
+                className="text-emerald-300 hover:text-white p-0.5"
+                title="Cerrar aviso"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {reauditing && (
             <div className="bg-cyan-950/30 border border-cyan-500/30 rounded-xl px-3.5 py-2.5 flex items-center gap-2.5 text-xs text-cyan-200">
               <Loader2 className="w-4 h-4 text-cyan-400 animate-spin shrink-0" />
@@ -1212,15 +1240,16 @@ export default function MeetingDetails({ meeting, onUpdateMeeting, onReplaceMeet
                       </div>
 
                       <div className="flex items-center gap-1 shrink-0">
-                        {mat.transcript && mat.transcript.length >= 30 && (
+                        {((mat.transcript && mat.transcript.length >= 30) || (mat.extractedContent && mat.extractedContent.length >= 80)) && (
                           <button
                             type="button"
                             disabled={applyingTranscriptId === mat.id}
                             onClick={() => handleApplyMaterialTranscript(mat.id)}
-                            className="px-2 py-1 rounded-lg text-[10px] font-semibold bg-indigo-500/20 hover:bg-indigo-500/35 disabled:opacity-50 text-indigo-200 border border-indigo-500/35 transition-colors"
-                            title="Usar esta transcripción como transcripción principal de la sesión"
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10px] font-semibold bg-emerald-500/15 hover:bg-emerald-500/30 disabled:opacity-50 text-emerald-200 border border-emerald-500/35 transition-colors"
+                            title="Reemplaza la transcripción corrupta, reconstruye el resumen/acuerdos con este material y recalcula las coincidencias"
                           >
-                            {applyingTranscriptId === mat.id ? 'Aplicando...' : 'Usar transcripción'}
+                            {applyingTranscriptId === mat.id && <Loader2 className="w-3 h-3 animate-spin" />}
+                            <span>{applyingTranscriptId === mat.id ? 'Reparando...' : 'Reparar sesión'}</span>
                           </button>
                         )}
                         {mat.url && (
