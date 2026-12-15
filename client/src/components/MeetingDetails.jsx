@@ -294,6 +294,7 @@ export default function MeetingDetails({ meeting, onUpdateMeeting, onReplaceMeet
 
           let uploadedFile = null;
           let tempStoragePath = '';
+          let fallbackText = '';
 
           // Capa 1: Subida directa navegador -> Gemini en bloques múltiplos exactos de chunkGranularity (8 MiB)
           if (startData.uploadUrl) {
@@ -344,6 +345,27 @@ export default function MeetingDetails({ meeting, onUpdateMeeting, onReplaceMeet
             }
           }
 
+          // Paso intermedio separado: mover archivo de Supabase a Gemini (propio timeout de 60s)
+          if (!uploadedFile?.uri && tempStoragePath) {
+            setUploadProgressText('Preparando archivo en Gemini...');
+            const stageRes = await fetch(`${API}/api/meetings/${meeting.id}/materials/stage-gemini`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                tempStoragePath,
+                fileName: file.name,
+                mimeType: inferredMime
+              })
+            });
+            const stageData = await parseJsonSafe(stageRes);
+            if (!stageRes.ok || !stageData.file?.uri) {
+              throw new Error(stageData.error || 'No se pudo preparar el archivo en Gemini.');
+            }
+            uploadedFile = stageData.file;
+            fallbackText = stageData.fallbackText || '';
+            tempStoragePath = '';
+          }
+
           // Capa 3: Respaldo en bloques de 3 MB ensamblados en /tmp del servidor y subidos en un POST raw
           if (!uploadedFile?.uri && !tempStoragePath) {
             const CHUNK_SIZE = 3 * 1024 * 1024;
@@ -370,7 +392,10 @@ export default function MeetingDetails({ meeting, onUpdateMeeting, onReplaceMeet
               if (!chunkRes.ok) {
                 throw new Error(chunkData.error || `Error subiendo bloque ${part + 1}`);
               }
-              if (isFinal) uploadedFile = chunkData.file;
+              if (isFinal) {
+                uploadedFile = chunkData.file;
+                if (chunkData.fallbackText) fallbackText = chunkData.fallbackText;
+              }
             }
           }
 
@@ -386,6 +411,7 @@ export default function MeetingDetails({ meeting, onUpdateMeeting, onReplaceMeet
               geminiFileUri: uploadedFile?.uri || '',
               geminiFileName: uploadedFile?.name || '',
               tempStoragePath,
+              fallbackText,
               fileName: file.name,
               mimeType: inferredMime,
               sizeBytes: file.size

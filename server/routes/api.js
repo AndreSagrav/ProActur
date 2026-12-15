@@ -1210,16 +1210,72 @@ router.post('/meetings/:id/materials/upload-chunk', upload.single('chunk'), asyn
       } catch (_) {}
     }
 
+    let fallbackText = '';
+    if (mimeType === 'application/pdf' || /\.pdf$/i.test(fileName)) {
+      try {
+        fallbackText = aiService._extractPdfTextFallback(fullBuffer).slice(0, 35000);
+      } catch (_) {}
+    }
+
     const uploaded = await aiService._uploadBufferToGeminiFiles(fullBuffer, mimeType, fileName, 32000);
-    res.json({ ok: true, file: uploaded });
+    res.json({ ok: true, file: uploaded, fallbackText });
   } catch (err) {
     console.error('[Material Upload Chunk Error]:', err);
     res.status(500).json({ error: err.message });
   }
 });
 
+// Paso intermedio: mover archivo grande desde Supabase Storage a Gemini Files API (su propio presupuesto de 60s)
+router.post('/meetings/:id/materials/stage-gemini', async (req, res) => {
+  const tempStoragePath = req.body?.tempStoragePath ? String(req.body.tempStoragePath).trim() : '';
+  try {
+    const meeting = await storageService.getMeetingById(req.params.id);
+    if (!meeting) {
+      return res.status(404).json({ error: 'Reunión no encontrada' });
+    }
+    if (!tempStoragePath || !tempStoragePath.startsWith(`uploads/${meeting.id}/`) || tempStoragePath.includes('..')) {
+      return res.status(400).json({ error: 'Ruta de archivo temporal inválida.' });
+    }
+
+    const supabase = getSupabaseClient();
+    if (!supabase) {
+      return res.status(500).json({ error: 'Supabase no disponible para recuperar el archivo temporal.' });
+    }
+
+    const { data: blob, error: dlErr } = await supabase.storage
+      .from(TEMP_MATERIAL_BUCKET)
+      .download(tempStoragePath);
+    if (dlErr || !blob) {
+      throw new Error(dlErr?.message || 'No se pudo descargar el archivo temporal desde Storage.');
+    }
+
+    const fileBuffer = Buffer.from(await blob.arrayBuffer());
+    const safeName = String(req.body?.fileName || 'material').trim() || 'material';
+    const safeMime = String(req.body?.mimeType || 'application/pdf').trim() || 'application/pdf';
+
+    let fallbackText = '';
+    if (safeMime === 'application/pdf' || /\.pdf$/i.test(safeName)) {
+      try {
+        fallbackText = aiService._extractPdfTextFallback(fileBuffer).slice(0, 35000);
+      } catch (_) {}
+    }
+
+    const uploaded = await aiService._uploadBufferToGeminiFiles(fileBuffer, safeMime, safeName, 36000);
+    res.json({ ok: true, file: uploaded, fallbackText });
+  } catch (err) {
+    console.error('[Material Stage Gemini Error]:', err);
+    res.status(500).json({ error: err.message });
+  } finally {
+    if (tempStoragePath) {
+      const sb = getSupabaseClient();
+      sb?.storage?.from(TEMP_MATERIAL_BUCKET).remove([tempStoragePath]).catch(() => {});
+    }
+  }
+});
+
 // Adjuntar y analizar visualmente PDF, imagen, documento, enlace web o video de YouTube como material de apoyo
 router.post('/meetings/:id/materials', upload.single('file'), async (req, res) => {
+  const reqStartedAt = Date.now();
   const tempStoragePath = req.body?.tempStoragePath ? String(req.body.tempStoragePath).trim() : '';
   try {
     const meeting = await storageService.getMeetingById(req.params.id);
@@ -1258,6 +1314,8 @@ router.post('/meetings/:id/materials', upload.single('file'), async (req, res) =
       ? `${rawT.slice(0, 1200)}\n...\n${rawT.slice(Math.floor(rawT.length / 2) - 600, Math.floor(rawT.length / 2) + 600)}\n...\n${rawT.slice(-1200)}`
       : rawT;
 
+    const fallbackText = req.body?.fallbackText ? String(req.body.fallbackText).slice(0, 35000) : '';
+
     const material = await aiService.analyzeSupportMaterial({
       fileBuffer,
       mimeType: req.file?.mimetype || req.body?.mimeType || null,
@@ -1267,6 +1325,8 @@ router.post('/meetings/:id/materials', upload.single('file'), async (req, res) =
       geminiFileUri: geminiFileUri || null,
       geminiFileName: geminiFileName || null,
       sizeBytes: Number(req.body?.sizeBytes) || (fileBuffer ? fileBuffer.length : 0),
+      fallbackText,
+      deadlineMs: reqStartedAt + 45000,
       meetingContext: {
         title: meeting.title,
         summary: meeting.summary,

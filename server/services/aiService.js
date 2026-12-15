@@ -1876,18 +1876,26 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown):
       maxCount: maxModels
     }).catch(() => []);
 
-    const fallbackList = [
-      ...this.getGeminiModels(),
-      'gemini-2.5-flash',
-      'gemini-2.5-flash-lite',
-      'gemini-2.0-flash'
-    ];
-    const seen = new Set((rankedGemini || []).map(m => m.model));
-    const pool = [...(rankedGemini || [])];
-    for (const fm of fallbackList) {
+    const fastFlashFirst = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash'];
+    const pool = [];
+    const seen = new Set();
+
+    for (const fm of fastFlashFirst) {
       if (!seen.has(fm)) {
         seen.add(fm);
         pool.push({ provider: 'gemini', model: fm, name: fm });
+      }
+    }
+    for (const rm of (rankedGemini || [])) {
+      if (rm?.model && !seen.has(rm.model)) {
+        seen.add(rm.model);
+        pool.push(rm);
+      }
+    }
+    for (const gm of this.getGeminiModels()) {
+      if (gm && !seen.has(gm)) {
+        seen.add(gm);
+        pool.push({ provider: 'gemini', model: gm, name: gm });
       }
     }
     const targetCap = strictMaxModels ? maxModels : Math.max(maxModels, 8);
@@ -1898,15 +1906,24 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown):
 
     for (const entry of candidates) {
       const rem = timeoutMs - (Date.now() - startedAt);
-      if (rem < 4000) break;
+      if (rem < 5000) break;
 
       const modelName = entry.model;
       const callStart = Date.now();
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), Math.min(perModelTimeoutMs, rem));
+      const modelTimeout = Math.max(4000, Math.min(perModelTimeoutMs, rem - 500));
+      const timer = setTimeout(() => controller.abort(), modelTimeout);
 
       try {
         const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`;
+        const generationConfig = {
+          temperature: 0.15,
+          responseMimeType: 'application/json',
+          maxOutputTokens: 4096
+        };
+        if (/^gemini-2\.5-flash$/i.test(modelName)) {
+          generationConfig.thinkingConfig = { thinkingBudget: 0 };
+        }
         const res = await fetch(endpoint, {
           method: 'POST',
           headers: {
@@ -1915,10 +1932,7 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown):
           },
           body: JSON.stringify({
             contents: [{ role: 'user', parts }],
-            generationConfig: {
-              temperature: 0.15,
-              responseMimeType: 'application/json'
-            }
+            generationConfig
           }),
           signal: controller.signal
         });
@@ -2480,7 +2494,7 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown):
    * - Enlaces de YouTube: Gemini mira el video directamente (fileData fileUri) o extrae subtítulos + metadatos como respaldo.
    * - Enlaces Web o PDFs remotos (ej. Google Drive): descarga/inspecciona automáticamente sin inventar contenido.
    */
-  async analyzeSupportMaterial({ fileBuffer = null, mimeType = null, fileName = null, url = null, userNote = '', meetingContext = {}, geminiFileUri = null, geminiFileName = null, sizeBytes = 0 } = {}) {
+  async analyzeSupportMaterial({ fileBuffer = null, mimeType = null, fileName = null, url = null, userNote = '', meetingContext = {}, geminiFileUri = null, geminiFileName = null, sizeBytes = 0, fallbackText = '', deadlineMs = 0 } = {}) {
     const cleanUrl = url ? String(url).trim() : '';
     const cleanGeminiUri = geminiFileUri ? String(geminiFileUri).trim() : '';
     if (!fileBuffer && !cleanUrl && !cleanGeminiUri) {
@@ -2545,19 +2559,19 @@ Devuelve ÚNICAMENTE JSON válido (sin markdown):
     let fullTranscript = '';
 
     const totalStart = Date.now();
-    const TOTAL_BUDGET_MS = 52000;
-    const getRemMs = () => TOTAL_BUDGET_MS - (Date.now() - totalStart);
+    const effectiveDeadline = (deadlineMs && deadlineMs > totalStart) ? deadlineMs : (totalStart + 45000);
+    const getRemMs = () => effectiveDeadline - Date.now();
 
     const analyzeVisualBinary = async (buf, safeMime, label) => {
       const prompt = buildVisualPrompt(`${safeMime}, "${label}"`);
-      const geminiBudget = Math.min(30000, Math.max(12000, getRemMs() - 12000));
+      const geminiBudget = Math.min(24000, Math.max(8000, getRemMs() - 10000));
       let geminiErr = null;
 
       try {
         const res = await this._callGeminiMultimodalJson([
           { text: prompt },
           { inlineData: { mimeType: safeMime, data: buf.toString('base64') } }
-        ], geminiBudget, { maxModels: 8, perModelTimeoutMs: 18000 });
+        ], geminiBudget, { maxModels: 3, perModelTimeoutMs: 15000, strictMaxModels: true });
         if (res?.parsed) return { ...res, visualAnalyzed: true };
       } catch (gErr) {
         geminiErr = gErr;
@@ -2602,12 +2616,12 @@ Devuelve ÚNICAMENTE JSON válido (sin markdown):
 
       if (safeMime === 'application/pdf') {
         const extractedPdfText = this._extractPdfTextFallback(buf);
-        if (extractedPdfText.length >= 80 && getRemMs() >= 6000) {
+        if (extractedPdfText.length >= 80 && getRemMs() >= 5500) {
           const txtRes = await analyzeTextStructured(
             extractedPdfText,
             label,
             false,
-            Math.max(8000, getRemMs() - 1500)
+            Math.min(10000, Math.max(4500, getRemMs() - 1500))
           );
           if (txtRes?.parsed || rawFallbackText) {
             return {
@@ -2637,7 +2651,7 @@ Devuelve ÚNICAMENTE JSON válido (sin markdown):
           preferWebSearch: false,
           webSearchQuery: label,
           returnMeta: true,
-          timeBudgetMs: Math.max(8000, timeBudgetMs)
+          timeBudgetMs: Math.max(3500, timeBudgetMs)
         }
       );
       return {
@@ -2654,16 +2668,19 @@ Devuelve ÚNICAMENTE JSON válido (sin markdown):
       finalMime = mimeType || (isVid ? 'video/mp4' : (isImg ? 'image/png' : 'application/pdf'));
       finalSize = Number(sizeBytes) || 0;
 
+      const hasPdfFallback = !isVid && fallbackText && String(fallbackText).trim().length >= 80;
+      let geminiErr = null;
       try {
-        if (geminiFileName) {
-          await this.waitForGeminiFileActive(geminiFileName, Math.min(16000, Math.max(4000, getRemMs() - 18000)));
+        if (isVid && geminiFileName) {
+          await this.waitForGeminiFileActive(geminiFileName, Math.min(10000, Math.max(2000, getRemMs() - 20000)));
         }
         const prompt = buildVisualPrompt(`${finalMime}, "${finalTitle}"`);
-        const geminiBudget = Math.max(15000, getRemMs() - 1500);
+        const reserveMs = hasPdfFallback ? 9500 : 1500;
+        const geminiBudget = Math.min(28000, Math.max(8000, getRemMs() - reserveMs));
         const res = await this._callGeminiMultimodalJson(
           [{ text: prompt }, { fileData: { mimeType: finalMime, fileUri: cleanGeminiUri } }],
           geminiBudget,
-          { maxModels: 6, perModelTimeoutMs: Math.min(24000, geminiBudget) }
+          { maxModels: 3, perModelTimeoutMs: Math.min(18000, geminiBudget), strictMaxModels: true }
         );
         parsed = res?.parsed || null;
         analyzedBy = res?.model ? `gemini:${res.model}` : null;
@@ -2671,8 +2688,28 @@ Devuelve ÚNICAMENTE JSON válido (sin markdown):
         if (isVid && typeof parsed?.transcript === 'string' && parsed.transcript.trim().length > 20) {
           fullTranscript = parsed.transcript.trim();
         }
+      } catch (err) {
+        geminiErr = err;
       } finally {
         if (geminiFileName) this._deleteGeminiFile(geminiFileName);
+      }
+
+      if (!parsed && hasPdfFallback && getRemMs() >= 5500) {
+        const txtRes = await analyzeTextStructured(
+          String(fallbackText),
+          finalTitle,
+          false,
+          Math.min(10000, Math.max(4500, getRemMs() - 1500))
+        );
+        if (txtRes?.parsed || rawFallbackText) {
+          parsed = txtRes?.parsed || null;
+          analyzedBy = txtRes?.model || 'pdf-text-fallback';
+          visualAnalyzed = false;
+        }
+      }
+
+      if (!parsed && !rawFallbackText) {
+        throw geminiErr || new Error('No se pudo analizar el archivo en el tiempo disponible. Intenta de nuevo.');
       }
     } else if (fileBuffer && fileBuffer.length > 0) {
       const lowerName = String(fileName || '').toLowerCase();
@@ -2694,15 +2731,16 @@ Devuelve ÚNICAMENTE JSON válido (sin markdown):
 
         if (isVideo || fileBuffer.length > 12 * 1024 * 1024) {
           let uploaded = null;
+          let largeErr = null;
           try {
-            const uploadBudget = Math.min(20000, Math.max(8000, getRemMs() - 15000));
+            const uploadBudget = Math.min(18000, Math.max(8000, getRemMs() - 18000));
             uploaded = await this._uploadBufferToGeminiFiles(fileBuffer, finalMime, finalTitle, uploadBudget);
             const prompt = buildVisualPrompt(`${finalMime}, "${finalTitle}"`);
-            const geminiBudget = Math.max(12000, getRemMs() - 1500);
+            const geminiBudget = Math.min(24000, Math.max(8000, getRemMs() - 9500));
             const res = await this._callGeminiMultimodalJson(
               [{ text: prompt }, { fileData: { mimeType: uploaded.mimeType || finalMime, fileUri: uploaded.uri } }],
               geminiBudget,
-              { maxModels: 6, perModelTimeoutMs: Math.min(24000, geminiBudget) }
+              { maxModels: 3, perModelTimeoutMs: Math.min(16000, geminiBudget), strictMaxModels: true }
             );
             parsed = res?.parsed || null;
             analyzedBy = res?.model ? `gemini:${res.model}` : null;
@@ -2710,8 +2748,31 @@ Devuelve ÚNICAMENTE JSON válido (sin markdown):
             if (isVideo && typeof parsed?.transcript === 'string' && parsed.transcript.trim().length > 20) {
               fullTranscript = parsed.transcript.trim();
             }
+          } catch (err) {
+            largeErr = err;
           } finally {
             if (uploaded?.name) this._deleteGeminiFile(uploaded.name);
+          }
+
+          if (!parsed && !isVideo && finalMime === 'application/pdf') {
+            const extractedPdfText = this._extractPdfTextFallback(fileBuffer);
+            if (extractedPdfText.length >= 80 && getRemMs() >= 5500) {
+              const txtRes = await analyzeTextStructured(
+                extractedPdfText,
+                finalTitle,
+                false,
+                Math.min(10000, Math.max(4500, getRemMs() - 1500))
+              );
+              if (txtRes?.parsed || rawFallbackText) {
+                parsed = txtRes?.parsed || null;
+                analyzedBy = txtRes?.model || 'pdf-text-fallback';
+                visualAnalyzed = false;
+              }
+            }
+          }
+
+          if (!parsed && !rawFallbackText) {
+            throw largeErr || new Error('No se pudo analizar el archivo grande antes del límite de tiempo.');
           }
         } else {
           const visRes = await analyzeVisualBinary(fileBuffer, finalMime, finalTitle);
@@ -2737,10 +2798,10 @@ Devuelve ÚNICAMENTE JSON válido (sin markdown):
 
         // B. Visión nativa de Gemini sobre el video, reservando fallback rápido si todos los modelos Gemini fallan
         const ytPrompt = buildVisualPrompt(`Video de YouTube "${finalTitle}" (${canonicalYtUrl})`);
-        const visionBudget = Math.min(38000, Math.max(0, getRemMs() - 10000));
+        const visionBudget = Math.min(26000, Math.max(0, getRemMs() - 9500));
         let ytVisRes = null;
 
-        if (visionBudget >= 10000 && config.GEMINI_API_KEY) {
+        if (visionBudget >= 9000 && config.GEMINI_API_KEY) {
           const videoPart = { fileData: { fileUri: canonicalYtUrl } };
           if (ytMeta.lengthSeconds > 1800) {
             videoPart.videoMetadata = { fps: 0.05 };
@@ -2751,16 +2812,17 @@ Devuelve ÚNICAMENTE JSON válido (sin markdown):
             ytVisRes = await this._callGeminiMultimodalJson(
               [{ text: ytPrompt }, videoPart],
               visionBudget,
-              { maxModels: 4, perModelTimeoutMs: Math.min(20000, visionBudget), strictMaxModels: false }
+              { maxModels: 3, perModelTimeoutMs: Math.min(15000, visionBudget), strictMaxModels: true }
             );
           } catch (vErr) {
             const msg = String(vErr?.message || '');
-            if (videoPart.videoMetadata && msg.includes('400') && getRemMs() >= 18000) {
+            if (videoPart.videoMetadata && msg.includes('400') && getRemMs() >= 15000) {
               try {
+                const retryBudget = Math.min(14000, getRemMs() - 8000);
                 ytVisRes = await this._callGeminiMultimodalJson(
                   [{ text: ytPrompt }, { fileData: { fileUri: canonicalYtUrl } }],
-                  Math.min(18000, getRemMs() - 9000),
-                  { maxModels: 2, perModelTimeoutMs: 14000, strictMaxModels: true }
+                  retryBudget,
+                  { maxModels: 2, perModelTimeoutMs: retryBudget, strictMaxModels: true }
                 );
               } catch (_) {}
             }
@@ -2775,7 +2837,7 @@ Devuelve ÚNICAMENTE JSON válido (sin markdown):
             fullTranscript = parsed.transcript.trim();
           }
         } else {
-          // C. Respaldo rápido garantizado antes de los 60s de Vercel con subtítulos, descripción y búsqueda
+          // C. Respaldo rápido garantizado antes de los 60s de Vercel con subtítulos, descripción y Groq
           const durationMin = ytMeta.lengthSeconds > 0 ? Math.round(ytMeta.lengthSeconds / 60) : 0;
           const combinedYt = [
             `Video: ${finalTitle}${ytMeta.author ? ` (Canal: ${ytMeta.author})` : ''}${durationMin ? ` | Duración: ~${durationMin} min` : ''}`,
@@ -2788,13 +2850,13 @@ Devuelve ÚNICAMENTE JSON válido (sin markdown):
           }
 
           rawFallbackText = combinedYt.slice(0, 45000);
-          if (getRemMs() >= 6500) {
+          if (getRemMs() >= 5000) {
             try {
               const txtRes = await analyzeTextStructured(
                 combinedYt,
                 finalTitle,
-                true,
-                Math.max(8000, getRemMs() - 1500)
+                false,
+                Math.min(9000, Math.max(4500, getRemMs() - 1500))
               );
               parsed = txtRes.parsed;
               analyzedBy = txtRes.model;
