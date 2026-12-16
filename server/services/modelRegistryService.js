@@ -142,12 +142,26 @@ const SEED_MODELS = [
     provider: 'groq',
     model: 'openai/gpt-oss-20b',
     display_name: 'Groq GPT-OSS 20B',
-    roles: ['live_fast'],
+    roles: ['live_fast', 'deep_analysis'],
     is_free: true,
     supports_audio: false,
     context_length: 131072,
     quality_score: 84,
     latency_ms: 700,
+    status: 'active',
+    consecutive_failures: 0
+  },
+  {
+    id: 'groq:llama-3.3-70b-versatile',
+    provider: 'groq',
+    model: 'llama-3.3-70b-versatile',
+    display_name: 'Groq Llama 3.3 70B Versatile',
+    roles: ['live_fast', 'deep_analysis'],
+    is_free: true,
+    supports_audio: false,
+    context_length: 131072,
+    quality_score: 90,
+    latency_ms: 950,
     status: 'active',
     consecutive_failures: 0
   },
@@ -572,11 +586,12 @@ class ModelRegistryService {
     };
 
     const permanent = this.isPermanentError(errorMessage);
+    const isRateOrTimeout = /(?:\(429\)|rate[_\s-]?limit|tokens per minute|quota|resource_exhausted|abort|timeout)/i.test(String(errorMessage || ''));
     const failures = (Number(existing.consecutive_failures) || 0) + 1;
     const isImmortal = IMMORTAL_ALIASES.has(id);
 
     let nextStatus = 'cooldown';
-    let cooldownMs = 90 * 1000; // 1er fallo: 90s
+    let cooldownMs = isRateOrTimeout ? 25 * 1000 : 45 * 1000;
 
     if (permanent && !isImmortal) {
       nextStatus = 'disabled';
@@ -585,9 +600,9 @@ class ModelRegistryService {
       nextStatus = 'cooldown';
       cooldownMs = 30 * 60 * 1000;
     } else if (failures === 2) {
-      cooldownMs = 5 * 60 * 1000; // 2do fallo: 5 min
+      cooldownMs = isRateOrTimeout ? 60 * 1000 : 120 * 1000;
     } else if (failures >= 3) {
-      cooldownMs = 15 * 60 * 1000; // 3er+ fallo: 15 min
+      cooldownMs = isRateOrTimeout ? 150 * 1000 : 300 * 1000;
     }
 
     const updated = {
@@ -693,27 +708,28 @@ class ModelRegistryService {
 
     eligible.sort((a, b) => scoreModel(b) - scoreModel(a));
 
-    // Si todos estuvieran en cooldown, usar los que expiran primero para no quedar sin servicio nunca
-    if (eligible.length === 0 && cooling.length > 0) {
-      cooling.sort((a, b) => a._cooldownTs - b._cooldownTs);
-      return cooling.slice(0, maxCount).map(m => ({
-        provider: m.provider,
-        model: m.model,
-        name: m.display_name || m.model,
-        qualityScore: m.quality_score,
-        latencyMs: m.latency_ms,
-        contextLength: m.context_length
-      }));
-    }
-
-    return eligible.slice(0, maxCount).map(m => ({
+    const mapEntry = (m) => ({
       provider: m.provider,
       model: m.model,
       name: m.display_name || m.model,
       qualityScore: m.quality_score,
       latencyMs: m.latency_ms,
       contextLength: m.context_length
-    }));
+    });
+
+    // Si todos estuvieran en cooldown, usar los que expiran primero para no quedar sin servicio nunca
+    if (eligible.length === 0 && cooling.length > 0) {
+      cooling.sort((a, b) => a._cooldownTs - b._cooldownTs);
+      return cooling.slice(0, maxCount).map(mapEntry);
+    }
+
+    const result = eligible.slice(0, maxCount).map(mapEntry);
+    if (result.length < maxCount && cooling.length > 0) {
+      cooling.sort((a, b) => a._cooldownTs - b._cooldownTs);
+      const tailCap = Math.min(3, maxCount - result.length);
+      result.push(...cooling.slice(0, tailCap).map(mapEntry));
+    }
+    return result;
   }
 
   // --- AUTO-DESCUBRIMIENTO EN CATÁLOGOS OFICIALES (/models) ---

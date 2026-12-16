@@ -1834,13 +1834,50 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown):
       link: 'ENLACE TÉCNICO',
       text: 'DOCUMENTO DE TEXTO'
     };
-    const perItemBudget = Math.max(800, Math.floor(maxChars / Math.min(materials.length, 8)));
+
+    const hasQuery = Boolean(query && String(query).trim().length >= 3);
+    let orderedMaterials = materials.map((m, idx) => ({ m, idx, score: 0 }));
+
+    if (hasQuery && materials.length > 1) {
+      const { keywords, rareTechTokens } = this._extractTechnicalKeywords(query);
+      orderedMaterials = materials.map((m, idx) => {
+        if (!m || typeof m !== 'object') return { m, idx, score: -1 };
+        const titleNorm = this.normalizeCompareKey(m.title || '');
+        const summaryInsightsNorm = this.normalizeCompareKey([
+          m.summary || '',
+          Array.isArray(m.visualInsights) ? m.visualInsights.join(' ') : ''
+        ].join(' '));
+        const contentNorm = this.normalizeCompareKey([
+          String(m.extractedContent || '').slice(0, 28000),
+          String(m.transcript || '').slice(0, 14000)
+        ].join(' '));
+
+        let score = 0;
+        for (const kw of keywords) {
+          const isRare = rareTechTokens.has(kw);
+          if (titleNorm && this._countTokenMatches(titleNorm, kw, 1) > 0) {
+            score += isRare ? 28 : 14;
+          }
+          if (summaryInsightsNorm && this._countTokenMatches(summaryInsightsNorm, kw, 1) > 0) {
+            score += isRare ? 20 : 10;
+          }
+          if (contentNorm && this._countTokenMatches(contentNorm, kw, 1) > 0) {
+            score += isRare ? 24 : 12;
+          }
+        }
+        if (m.visualAnalyzed || String(m.extractedContent || '').length >= 400) {
+          score += 12;
+        }
+        return { m, idx, score };
+      }).sort((a, b) => b.score - a.score || a.idx - b.idx);
+    }
+
+    const perItemBudget = Math.max(800, Math.floor(maxChars / Math.min(orderedMaterials.length, 8)));
     const blocks = [];
     let totalLen = 0;
-    const hasQuery = Boolean(query && String(query).trim().length >= 3);
 
-    for (let i = 0; i < materials.length; i++) {
-      const m = materials[i];
+    for (let i = 0; i < orderedMaterials.length; i++) {
+      const m = orderedMaterials[i].m;
       if (!m || typeof m !== 'object') continue;
       const tag = labels[m.kind] || 'MATERIAL DE APOYO';
       const insights = Array.isArray(m.visualInsights) && m.visualInsights.length > 0
@@ -1850,8 +1887,12 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown):
       const rawTranscript = String(m.transcript || '').trim();
       const hasDistinctTranscript = rawTranscript && rawTranscript.length > 40 && rawTranscript !== rawContent;
 
+      const itemMaxBudget = (hasQuery && i === 0 && orderedMaterials.length > 1 && maxChars <= 10000)
+        ? Math.min(maxChars, Math.max(perItemBudget, Math.floor(maxChars * 0.55)))
+        : perItemBudget;
+
       const overhead = (m.title || '').length + (m.summary || '').length + insights.length + 180;
-      const remainingBudget = Math.max(400, perItemBudget - overhead);
+      const remainingBudget = Math.max(400, itemMaxBudget - overhead);
       const contentBudget = hasDistinctTranscript ? Math.floor(remainingBudget * 0.45) : remainingBudget;
       const transcriptBudget = hasDistinctTranscript ? Math.max(300, remainingBudget - contentBudget) : 0;
 
@@ -1893,6 +1934,91 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown):
       return `${joined.slice(0, Math.max(120, maxChars - 18))}\n... [recortado]`;
     }
     return joined;
+  }
+
+  _buildTopMaterialsFocusBlock(rankedMeetings = [], query = '', maxChars = 6500) {
+    if (!Array.isArray(rankedMeetings) || rankedMeetings.length === 0 || maxChars <= 0) {
+      return { block: '', includedKeys: new Set() };
+    }
+
+    const uniqueByKey = new Map();
+    for (const r of rankedMeetings) {
+      const mats = Array.isArray(r?.meeting?.supportMaterials) ? r.meeting.supportMaterials : [];
+      for (const sm of mats) {
+        if (!sm || typeof sm !== 'object') continue;
+        const key = this.normalizeCompareKey(sm.title || '') || String(sm.id || '').trim();
+        if (!key) continue;
+        const prev = uniqueByKey.get(key);
+        const curRichness = (sm.visualAnalyzed ? 100000 : 0) + String(sm.extractedContent || '').length + String(sm.transcript || '').length;
+        const prevRichness = prev
+          ? ((prev.visualAnalyzed ? 100000 : 0) + String(prev.extractedContent || '').length + String(prev.transcript || '').length)
+          : -1;
+        if (!prev || curRichness > prevRichness) {
+          uniqueByKey.set(key, sm);
+        }
+      }
+    }
+
+    if (uniqueByKey.size === 0) {
+      return { block: '', includedKeys: new Set() };
+    }
+
+    const { keywords, rareTechTokens } = this._extractTechnicalKeywords(query || '');
+    const scored = [];
+    let idx = 0;
+
+    for (const [key, m] of uniqueByKey.entries()) {
+      const titleNorm = this.normalizeCompareKey(m.title || '');
+      const summaryInsightsNorm = this.normalizeCompareKey([
+        m.summary || '',
+        Array.isArray(m.visualInsights) ? m.visualInsights.join(' ') : ''
+      ].join(' '));
+      const contentNorm = this.normalizeCompareKey([
+        String(m.extractedContent || '').slice(0, 28000),
+        String(m.transcript || '').slice(0, 14000)
+      ].join(' '));
+
+      let score = 0;
+      let matchScore = 0;
+      for (const kw of keywords) {
+        const isRare = rareTechTokens.has(kw);
+        if (titleNorm && this._countTokenMatches(titleNorm, kw, 1) > 0) {
+          const pts = isRare ? 28 : 14;
+          score += pts;
+          matchScore += pts;
+        }
+        if (summaryInsightsNorm && this._countTokenMatches(summaryInsightsNorm, kw, 1) > 0) {
+          const pts = isRare ? 20 : 10;
+          score += pts;
+          matchScore += pts;
+        }
+        if (contentNorm && this._countTokenMatches(contentNorm, kw, 1) > 0) {
+          const pts = isRare ? 24 : 12;
+          score += pts;
+          matchScore += pts;
+        }
+      }
+
+      if (m.visualAnalyzed || String(m.extractedContent || '').length >= 400) {
+        score += 12;
+      }
+
+      scored.push({ key, m, score, matchScore, idx: idx++ });
+    }
+
+    scored.sort((a, b) => b.score - a.score || a.idx - b.idx);
+    const matched = scored.filter(s => s.matchScore > 0);
+    const selectedEntries = matched.length > 0
+      ? matched.slice(0, 4)
+      : scored.filter(s => s.m.visualAnalyzed || String(s.m.extractedContent || '').length >= 400).slice(0, 2);
+
+    if (selectedEntries.length === 0) {
+      return { block: '', includedKeys: new Set() };
+    }
+
+    const block = this._formatSupportMaterialsContext(selectedEntries.map(s => s.m), maxChars, query);
+    const includedKeys = new Set(selectedEntries.map(s => s.key));
+    return { block, includedKeys };
   }
 
   _extractYoutubeId(rawUrl = '') {
@@ -3996,6 +4122,7 @@ Responde ÚNICAMENTE con un objeto JSON válido (sin markdown):
     persona = 'second_brain',
     maxTotalTranscriptChars = 260000,
     maxTotalMaterialsChars = 90000,
+    maxFocusMaterialsChars = null,
     maxMeetingsWithTranscript = 12,
     maxMetadataMeetings = 25,
     maxNoteChars = 1500,
@@ -4053,25 +4180,44 @@ Responde ÚNICAMENTE con un objeto JSON válido (sin markdown):
       totalTranscriptCharsInjected += textToInclude.length;
     }
 
-    // Presupuesto estricto para material visual/PDFs solo en las reuniones principales seleccionadas
+    const focusBudget = (maxFocusMaterialsChars !== null && maxFocusMaterialsChars !== undefined)
+      ? Number(maxFocusMaterialsChars)
+      : (maxTotalMaterialsChars >= 50000 ? 22000 : (maxTotalMaterialsChars >= 18000 ? 10000 : 5800));
+    const topMatFocus = this._buildTopMaterialsFocusBlock(rankedMeetings, queryForSmartSlice, focusBudget);
+    const seenMatTitles = new Set(topMatFocus.includedKeys);
+
+    // Presupuesto estricto para material visual/PDFs solo en las reuniones principales seleccionadas (sin duplicar PDFs ya incluidos)
     const withMaterials = rankedMeetings.filter(r => Array.isArray(r.meeting.supportMaterials) && r.meeting.supportMaterials.length > 0);
     const chosenForMaterials = withMaterials.slice(0, maxMeetingsWithTranscript);
     const totalMatScore = chosenForMaterials.reduce((acc, r) => acc + Math.max(10, r.score), 0) || 1;
-    const minMatBudget = chosenForMaterials.length > 0
+    const minMatBudget = chosenForMaterials.length > 0 && maxTotalMaterialsChars > 0
       ? Math.min(1800, Math.floor(maxTotalMaterialsChars / chosenForMaterials.length))
       : 0;
     const materialsMap = new Map();
-    for (const r of chosenForMaterials) {
-      const key = r.meeting.id || r.recencyIndex;
-      const proportionalMat = Math.floor((Math.max(10, r.score) / totalMatScore) * maxTotalMaterialsChars);
-      const matBudget = Math.max(minMatBudget, proportionalMat);
-      const formattedMat = this._formatSupportMaterialsContext(
-        r.meeting.supportMaterials || [],
-        matBudget,
-        queryForSmartSlice
-      );
-      if (formattedMat) {
-        materialsMap.set(key, formattedMat);
+    if (maxTotalMaterialsChars > 0) {
+      for (const r of chosenForMaterials) {
+        const key = r.meeting.id || r.recencyIndex;
+        const filteredMats = (r.meeting.supportMaterials || []).filter(sm => {
+          if (!sm || typeof sm !== 'object') return false;
+          const mKey = this.normalizeCompareKey(sm.title || '') || String(sm.id || '').trim();
+          return !mKey || !seenMatTitles.has(mKey);
+        });
+        if (filteredMats.length === 0) continue;
+
+        const proportionalMat = Math.floor((Math.max(10, r.score) / totalMatScore) * maxTotalMaterialsChars);
+        const matBudget = Math.max(minMatBudget, proportionalMat);
+        const formattedMat = this._formatSupportMaterialsContext(
+          filteredMats,
+          matBudget,
+          queryForSmartSlice
+        );
+        if (formattedMat) {
+          materialsMap.set(key, formattedMat);
+          for (const sm of filteredMats) {
+            const mKey = this.normalizeCompareKey(sm.title || '') || String(sm.id || '').trim();
+            if (mKey) seenMatTitles.add(mKey);
+          }
+        }
       }
     }
 
@@ -4138,7 +4284,7 @@ FECHA Y HORA ACTUAL (Costa Rica): ${nowCR}
 
 PREGUNTA PRIORITARIA DE CÉSAR (responde directa y completamente TODOS los incisos solicitados, sin cambiarla por un briefing genérico):
 "${question}"
-${financeBrief ? `\n${financeBrief}\n` : ''}
+${topMatFocus.block ? `\nEVIDENCIA DIRECTA DE PDFs / MATERIALES VISUALES MÁS RELEVANTES (PRIORIDAD MÁXIMA — FUENTE OFICIAL):\n${topMatFocus.block}\n` : ''}${financeBrief ? `\n${financeBrief}\n` : ''}
 ARCHIVO DE REUNIONES Y TRANSCRIPCIONES (${rankedMeetings.length} registradas; ${transcriptsIncludedCount} con transcripción detallada inyectada):
 ${meetingsContext || 'No hay reuniones registradas aún.'}
 
@@ -4156,7 +4302,12 @@ ESTÁNDAR OBLIGATORIO DE EXCELENCIA (PRIMER NIVEL MUNDIAL):
    - SOLO si un concepto/término no quedó definido en la reunión o suena deformado por ASR, analiza las pistas del entorno (idioma, montos, vocabulario cercano) para deducir interpretaciones probables y usa Google Search / el Dossier Web para ofrecer la mejor respuesta fundamentada de acuerdo con el contexto de la reunión, separando claramente:
      * **Según tus transcripciones / notas:** (hechos verificables)
      * **Análisis contextual / verificación en internet:** (hipótesis ASR y explicación investigada, citando fuentes)
-4. PREGUNTAS DE EVALUACIÓN O OPCIÓN MÚLTIPLE: Si César formula una pregunta tipo examen o de selección múltiple, inicia de inmediato con **Respuesta correcta: [Letra]. [Texto]**, justifícala con la transcripción y explica por qué las demás opciones son incorrectas.
+4. PREGUNTAS DE EVALUACIÓN O OPCIÓN MÚLTIPLE:
+   - Prioriza siempre los **PDFs / materiales oficiales** por encima de transcripciones ruidosas de audio y responde con rigor técnico estricto.
+   - PROHIBIDO elegir una opción solo porque una palabra suelta aparezca en un resumen: verifica la **mecánica exacta del protocolo, dirección del tráfico, capa del error y sintaxis CLI del fabricante** para cada alternativa (ej.: una VLAN incorrecta da timeout, nunca SIP 403 Forbidden; STUN sirve para Connection Request ACS→CPE tras NAT, no para que la ONU envíe Inform en WAN tipo TR-069; en V-SOL se usa DHCP Option 138 CAPWAP y "show ip igmp snooping statistics", mientras Cisco usa Option 43, Huawei usa "display ..." y ZTE usa "show igmp mp-statistics" / "mvlan").
+   - Respeta negaciones ("NOT", "NO", "excepto") y preguntas de múltiples respuestas ("Two-answer Question" / "Select all that apply") entregando exactamente el número de letras solicitado.
+   - Si el dato exacto no está literal en los PDFs/transcripciones, usa el estándar técnico/RFC/fabricante real antes que forzar una frase sin relación del resumen.
+   - Inicia de inmediato con **Respuesta correcta: [Letra(s)]. [Texto]**, justifícala con evidencia real y explica por qué cada otra opción es incorrecta.
 5. FINANZAS PERSONALES (si la pregunta involucra cuentas/deudas/inversiones en Costa Rica): Aplica rigor de CFO (priorizar liquidación de deuda cara como Wink Crédito al 32% anual en CRC, proteger liquidez operativa y evaluar CDPs o fondos a la vista de Banco Popular / BAC).
 6. CALIDAD DE REDACCIÓN: Responde en español claro, profundo, estructurado y accionable (subtítulos breves, viñetas, tablas y negritas). Sin relleno genérico ni disculpas robóticas.`;
 
@@ -4175,17 +4326,21 @@ ESTÁNDAR OBLIGATORIO DE EXCELENCIA (PRIMER NIVEL MUNDIAL):
     if (!rankedMeetings || rankedMeetings.length === 0) {
       return 'No fue posible conectar con los modelos remotos en este instante y aún no hay reuniones guardadas en el historial.';
     }
-    const top = rankedMeetings.slice(0, 5);
+    const matFocus = this._buildTopMaterialsFocusBlock(rankedMeetings, question, 1400);
+    const top = rankedMeetings.slice(0, 4);
     const lines = [
       '⚠️ Los proveedores remotos de IA no respondieron en este instante, pero rescaté estos fragmentos directos de tus registros locales/nube:\n'
     ];
+    if (matFocus.block) {
+      lines.push(`**Material oficial más relevante para tu consulta:**\n${matFocus.block}\n`);
+    }
     for (const r of top) {
       const m = r.meeting;
-      const matBlock = Array.isArray(m.supportMaterials) && m.supportMaterials.length > 0
+      const matBlock = !matFocus.block && Array.isArray(m.supportMaterials) && m.supportMaterials.length > 0
         ? this._formatSupportMaterialsContext(m.supportMaterials, 550, question)
         : '';
       const txExcerpt = r.cleanTranscript
-        ? this.buildSmartTranscriptContext(r.cleanTranscript, question, matBlock ? 450 : 850)
+        ? this.buildSmartTranscriptContext(r.cleanTranscript, question, matBlock ? 450 : 750)
         : '';
       const body = [
         matBlock ? `Material de apoyo:\n${matBlock}` : '',
@@ -4234,7 +4389,8 @@ ESTÁNDAR OBLIGATORIO DE EXCELENCIA (PRIMER NIVEL MUNDIAL):
       financeBrief,
       persona,
       maxTotalTranscriptChars: 115000,
-      maxTotalMaterialsChars: 85000,
+      maxTotalMaterialsChars: 65000,
+      maxFocusMaterialsChars: 22000,
       maxMeetingsWithTranscript: 8,
       maxMetadataMeetings: 12,
       maxNoteChars: 900,
@@ -4249,8 +4405,9 @@ ESTÁNDAR OBLIGATORIO DE EXCELENCIA (PRIMER NIVEL MUNDIAL):
       history,
       financeBrief,
       persona,
-      maxTotalTranscriptChars: 18000,
-      maxTotalMaterialsChars: 24000,
+      maxTotalTranscriptChars: 16000,
+      maxTotalMaterialsChars: 14000,
+      maxFocusMaterialsChars: 10000,
       maxMeetingsWithTranscript: 6,
       maxMetadataMeetings: 8,
       maxNoteChars: 300,
@@ -4265,13 +4422,31 @@ ESTÁNDAR OBLIGATORIO DE EXCELENCIA (PRIMER NIVEL MUNDIAL):
       history,
       financeBrief,
       persona,
-      maxTotalTranscriptChars: 6500,
-      maxTotalMaterialsChars: 12500,
-      maxMeetingsWithTranscript: 6,
+      maxTotalTranscriptChars: 2800,
+      maxTotalMaterialsChars: 3200,
+      maxFocusMaterialsChars: 5600,
+      maxMeetingsWithTranscript: 4,
       maxMetadataMeetings: 6,
-      maxNoteChars: 150,
-      maxNotesCount: 4,
-      maxHistoryItems: 4
+      maxNoteChars: 120,
+      maxNotesCount: 2,
+      maxHistoryItems: 3
+    });
+
+    const microBuilt = this._buildSecondBrainPrompt({
+      question,
+      rankedMeetings,
+      notesList,
+      history,
+      financeBrief,
+      persona,
+      maxTotalTranscriptChars: 1200,
+      maxTotalMaterialsChars: 0,
+      maxFocusMaterialsChars: 4200,
+      maxMeetingsWithTranscript: 3,
+      maxMetadataMeetings: 4,
+      maxNoteChars: 0,
+      maxNotesCount: 0,
+      maxHistoryItems: 2
     });
 
     const localFallback = this._buildLocalTranscriptFallback(question, rankedMeetings);
@@ -4283,6 +4458,7 @@ ESTÁNDAR OBLIGATORIO DE EXCELENCIA (PRIMER NIVEL MUNDIAL):
       compactBuilt.prompt,
       {
         ultraCompactPrompt: groqBuilt.prompt,
+        microPrompt: microBuilt.prompt,
         useGoogleSearch: true,
         preferWebSearch: true,
         webSearchQuery: question,
@@ -4384,7 +4560,7 @@ INSTRUCCIONES:
 2. CERO INVENCIONES Y CERO PREMISAS FALSAS: PROHIBIDO inventar citas ("en la sesión dijeron...") o aceptar premisas técnicas mezcladas (ej. aclarar desde la primera línea que SIP es VoIP y el video multicast IPTV usa IGMP/IGMPv2).
 3. ANÁLISIS CONTEXTUAL Y DECODIFICACIÓN ASR: Si la transcripción responde lo consultado, contesta directo con rigor. SOLO si un término no quedó definido o tiene ruido fonético ASR (ej. "118 ringings"→"180 Ringing", "PicoLT"→"OLT"), deduce las pistas del entorno (idioma, cifras, tema) y plantea interpretaciones probables aclarando con "(hipótesis contextual / ASR)", contrastando también con "[Material de apoyo: Título]".
 4. CRUCE CON OTRAS SESIONES: Si se incluye el bloque OTRAS GRABACIONES RELACIONADAS porque el tema sí se vio en otra reunión del historial, indícalo al inicio ("Esto no se vio en esta sesión, pero sí consta en [Título] ([Fecha]):") y responde con base en esos pasajes.
-5. VERIFICACIÓN EN INTERNET ANTE VACÍOS: Cuando la grabación no contenga la explicación completa, usa Google Search o el Dossier Web para entregar la mejor respuesta fundamentada según el contexto de la reunión, separando **Según la transcripción / material adjunto** de **Análisis contextual / verificación técnica**. En preguntas de opción múltiple abre con **Respuesta correcta: [Letra]. [Texto]** y explica por qué las demás opciones son incorrectas.
+5. VERIFICACIÓN EN INTERNET Y RIGOR TÉCNICO EN EXÁMENES: Cuando la grabación no contenga la explicación completa, usa Google Search o el Dossier Web para entregar la mejor respuesta fundamentada. Prioriza siempre PDFs oficiales sobre transcripciones ruidosas y PROHIBIDO elegir una opción de examen solo porque una palabra suelta aparezca en un resumen: verifica protocolo, dirección del tráfico, capa del error y sintaxis CLI del fabricante (ej. VLAN mal = timeout, no 403; STUN = Connection Request tras NAT, no Inform en WAN TR-069; V-SOL usa Option 138 y show ip igmp snooping statistics vs Cisco Option 43, Huawei display y ZTE show igmp mp-statistics / mvlan). Respeta negaciones ("NOT") y preguntas múltiples ("Two-answer Question"). En opción múltiple abre con **Respuesta correcta: [Letra(s)]. [Texto]** y justifica por qué las demás opciones son incorrectas.
 `;
   }
 
@@ -4440,6 +4616,7 @@ INSTRUCCIONES:
   async _runLongContextQuery(prompt, fallbackSummary = '', compactPrompt = null, options = {}) {
     const {
       ultraCompactPrompt = null,
+      microPrompt = null,
       useGoogleSearch = false,
       preferWebSearch = false,
       webSearchQuery = '',
@@ -4482,7 +4659,7 @@ INSTRUCCIONES:
 
     const buildGroqSafePrompt = (basePrompt, extraWebText = '') => {
       const sourceText = String(ultraCompactPrompt || basePrompt || '');
-      return appendWebSafely(sourceText, extraWebText, 24500, 5500);
+      return appendWebSafely(sourceText, extraWebText, 16500, 4500);
     };
 
     const buildStandardSafePrompt = (basePrompt, extraWebText = '') => {
@@ -4702,6 +4879,75 @@ INSTRUCCIONES:
       } catch (err) {
         modelRegistryService.recordFailure(provider, model, err.message);
         console.warn(`[LongContext AI] Error con ${name}:`, err.message);
+      }
+    }
+
+    // Rescate paralelo de emergencia (Promise.any) antes de rendirse al fallback local
+    if (getRemainingMs() >= 4500) {
+      const rescuePrompt = clipPromptPreservingTail(
+        microPrompt || ultraCompactPrompt || groqOrSmallPrompt,
+        9500,
+        3500
+      );
+      const rescueTimeout = Math.min(7500, Math.max(3000, getRemainingMs() - 900));
+      const rescueSys = 'Eres un ingeniero senior y analista técnico. Prioriza los PDFs adjuntos y las reglas reales de protocolo/CLI por encima de ruido de audio. Responde directo y en español.';
+      const racers = [];
+
+      if (config.GROQ_API_KEY) {
+        const tStart = Date.now();
+        racers.push(
+          this.callGroq(rescuePrompt, rescueSys, 'llama-3.3-70b-versatile', rescueTimeout).then(ans => {
+            if (!ans) throw new Error('Respuesta vacía Groq');
+            modelRegistryService.recordSuccess('groq', 'llama-3.3-70b-versatile', Date.now() - tStart);
+            return { text: ans, provider: 'groq', model: 'llama-3.3-70b-versatile', sources: [] };
+          })
+        );
+      }
+      if (config.GEMINI_API_KEY) {
+        const tStart = Date.now();
+        racers.push(
+          this.callGeminiText(rescuePrompt, '', 'gemini-3.6-flash', {
+            useGoogleSearch: false,
+            timeoutMs: rescueTimeout,
+            returnMeta: true
+          }).then(res => {
+            if (!res?.text) throw new Error('Respuesta vacía Gemini');
+            modelRegistryService.recordSuccess('gemini', 'gemini-3.6-flash', Date.now() - tStart);
+            return {
+              text: res.text,
+              provider: 'gemini',
+              model: 'gemini-3.6-flash',
+              sources: Array.isArray(res.sources) ? res.sources : []
+            };
+          })
+        );
+      }
+      if (config.OPENROUTER_API_KEY) {
+        const tStart = Date.now();
+        racers.push(
+          this.callOpenRouter(rescuePrompt, rescueSys, 'openrouter/free', rescueTimeout).then(ans => {
+            if (!ans) throw new Error('Respuesta vacía OpenRouter');
+            modelRegistryService.recordSuccess('openrouter', 'openrouter/free', Date.now() - tStart);
+            return { text: ans, provider: 'openrouter', model: 'openrouter/free', sources: [] };
+          })
+        );
+      }
+
+      if (racers.length > 0) {
+        try {
+          const winner = await Promise.any(racers);
+          if (winner?.text) {
+            const combinedSources = mergeSources(winner.sources || []);
+            return await wrapResult(winner.text, {
+              model: winner.model,
+              provider: winner.provider,
+              grounded: combinedSources.length > 0,
+              sources: combinedSources
+            });
+          }
+        } catch (raceErr) {
+          console.warn('[LongContext AI] Rescate paralelo agotado:', raceErr.message);
+        }
       }
     }
 
