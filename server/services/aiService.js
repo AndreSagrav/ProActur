@@ -4628,7 +4628,9 @@ INSTRUCCIONES:
       returnMeta = false,
       timeBudgetMs = 42000,
       maxSingleCallTimeoutMs = 14000,
-      maxOutputTokens = null
+      maxOutputTokens = null,
+      preferFrontier = false,
+      responseMimeType = null
     } = options;
     const startedAt = Date.now();
     const getRemainingMs = () => timeBudgetMs - (Date.now() - startedAt);
@@ -4695,9 +4697,15 @@ INSTRUCCIONES:
       });
     }
 
+    const isWeakModel = (m) => /lite|mini|20b|8b|openrouter\/free|:free$/i.test(String(m?.model || ''));
+    const sortFrontier = (arr) => preferFrontier
+      ? [...arr].sort((a, b) => Number(isWeakModel(a)) - Number(isWeakModel(b)))
+      : arr;
+
     const hasNonGemini = basePool.some(m => m.provider !== 'gemini');
-    const geminiOnly = basePool.filter(m => m.provider === 'gemini');
-    const nonGeminiOnly = basePool.filter(m => m.provider !== 'gemini');
+    const geminiOnly = sortFrontier(basePool.filter(m => m.provider === 'gemini'));
+    const nonGeminiOnly = sortFrontier(basePool.filter(m => m.provider !== 'gemini'));
+    const orderedBasePool = sortFrontier(basePool);
     const cappedGemini = hasNonGemini ? geminiOnly.slice(0, 2) : geminiOnly;
 
     // Priorizar máximo 2 modelos Gemini al inicio si usa Google Search o contexto >36K, reservando siempre ventana para Groq/OpenRouter/Cerebras
@@ -4705,7 +4713,7 @@ INSTRUCCIONES:
       ? [...cappedGemini, ...nonGeminiOnly]
       : (() => {
           let gCount = 0;
-          return basePool.filter(m => {
+          return orderedBasePool.filter(m => {
             if (m.provider !== 'gemini') return true;
             gCount += 1;
             return !hasNonGemini || gCount <= 2;
@@ -4782,7 +4790,8 @@ INSTRUCCIONES:
               useGoogleSearch: Boolean(allowSearch),
               timeoutMs: geminiTimeout,
               returnMeta: true,
-              maxOutputTokens
+              maxOutputTokens,
+              responseMimeType: (!allowSearch && responseMimeType) ? responseMimeType : null
             });
             if (res?.text) {
               modelRegistryService.recordSuccess(provider, model, Date.now() - callStart);
@@ -4803,7 +4812,8 @@ INSTRUCCIONES:
                 useGoogleSearch: false,
                 timeoutMs: Math.min(maxSingleCallTimeoutMs, Math.max(3500, remAfter - geminiReserveMs)),
                 returnMeta: true,
-                maxOutputTokens
+                maxOutputTokens,
+                responseMimeType
               });
               if (resPlain?.text) {
                 modelRegistryService.recordSuccess(provider, model, Date.now() - callStart);
@@ -5527,7 +5537,8 @@ REGLAS CRÍTICAS DE EXCELENCIA:
         returnMeta: true,
         timeBudgetMs,
         maxSingleCallTimeoutMs: Math.min(34000, Math.max(18000, timeBudgetMs - 10000)),
-        maxOutputTokens: 24576
+        maxOutputTokens: 24576,
+        preferFrontier: true
       }
     );
 
@@ -5646,74 +5657,163 @@ REGLAS DEL ÍNDICE:
         returnMeta: true,
         timeBudgetMs,
         maxSingleCallTimeoutMs: Math.min(20000, Math.max(8000, timeBudgetMs - 4000)),
-        maxOutputTokens: 4096
+        maxOutputTokens: 4096,
+        preferFrontier: true,
+        responseMimeType: 'application/json'
       }
     );
 
     const parsed = this.cleanJsonResponse(res?.answer);
-    let sections = Array.isArray(parsed?.sections)
-      ? parsed.sections
-          .filter(s => s && typeof s.title === 'string' && s.title.trim())
+    const rawSections = parsed?.sections || parsed?.chapters || parsed?.capitulos || parsed?.secciones || parsed?.outline || [];
+    let sections = Array.isArray(rawSections)
+      ? rawSections
+          .filter(s => s && typeof (s.title || s.titulo || s.name) === 'string' && String(s.title || s.titulo || s.name).trim())
           .slice(0, 8)
-          .map((s, idx) => ({
-            id: String(s.id || `sec-${idx + 1}`).trim(),
-            title: String(s.title).replace(/^#+\s*/, '').trim(),
-            focus: String(s.focus || 'Desarrollo técnico detallado con evidencia, comandos, tablas y verificaciones.').trim(),
-            targetMaterialIndexes: Array.isArray(s.targetMaterialIndexes)
-              ? s.targetMaterialIndexes.map(n => Number(n)).filter(n => Number.isInteger(n) && n >= 1 && n <= uniqueMaterials.length)
-              : [],
-            includeChecklist: Boolean(s.includeChecklist)
-          }))
+          .map((s, idx) => {
+            const rawIdxs = s.targetMaterialIndexes || s.materials || s.materialIndexes || [];
+            return {
+              id: String(s.id || `sec-${idx + 1}`).trim(),
+              title: String(s.title || s.titulo || s.name).replace(/^#+\s*/, '').trim(),
+              focus: String(s.focus || s.description || s.enfoque || 'Desarrollo técnico detallado con evidencia, comandos, tablas y verificaciones.').trim(),
+              targetMaterialIndexes: Array.isArray(rawIdxs)
+                ? rawIdxs.map(n => Number(n)).filter(n => Number.isInteger(n) && n >= 1 && n <= uniqueMaterials.length)
+                : [],
+              includeChecklist: Boolean(s.includeChecklist)
+            };
+          })
       : [];
 
-    // Garantizar que ningún material único quede sin asignar si la IA omitió alguno
+    const countTokenOverlap = (setA, setB) => {
+      if (!setA || !setB || setA.size === 0 || setB.size === 0) return 0;
+      let hits = 0;
+      for (const tok of setA) if (setB.has(tok)) hits++;
+      return hits;
+    };
+
+    // Garantizar que ningún material único quede sin asignar emparejando semánticamente por tokens
     if (sections.length > 0 && uniqueMaterials.length > 0) {
       const assigned = new Set(sections.flatMap(s => s.targetMaterialIndexes));
-      allMatIndexes.forEach((idxNum, pos) => {
-        if (!assigned.has(idxNum)) {
-          sections[pos % sections.length].targetMaterialIndexes.push(idxNum);
-        }
+      const secTokenSets = sections.map(s => this.extractSignificantTokens(`${s.title} ${s.focus}`));
+      allMatIndexes.forEach((idxNum) => {
+        if (assigned.has(idxNum)) return;
+        const mat = uniqueMaterials[idxNum - 1];
+        const matTokens = this.extractSignificantTokens(`${mat?.title || ''} ${mat?.name || ''} ${mat?.summary || ''}`);
+        let bestIdx = 0;
+        let bestScore = -1;
+        secTokenSets.forEach((sToks, sIdx) => {
+          const score = countTokenOverlap(matTokens, sToks);
+          if (score > bestScore) {
+            bestScore = score;
+            bestIdx = sIdx;
+          }
+        });
+        sections[bestIdx].targetMaterialIndexes.push(idxNum);
       });
     }
 
-    // Fallback determinista si la IA no devolvió JSON válido
+    // Fallback determinista inteligente agrupado por PDF/tema si la IA no devolvió JSON válido
     if (sections.length === 0) {
-      const fallbackTitlesByType = {
-        technical_manual: [
-          'Capítulo 1: Objetivo, Alcance, Requisitos y Arquitectura',
-          'Capítulo 2: Procedimientos de Configuración e Implementación Paso a Paso',
-          'Capítulo 3: Optimización, Seguridad y Operación Avanzada',
-          'Capítulo 4: Troubleshooting, Diagnóstico y Tablas de Fallas',
-          'Capítulo 5: Referencia Rápida y Checklist de Verificación en Campo'
-        ],
-        study_guide: [
-          '1. Mapa de Temas Clave y Fundamentos',
-          '2. Desarrollo Técnico Consolidado — Módulo I',
-          '3. Desarrollo Técnico Consolidado — Módulo II',
-          '4. Tablas Comparativas, Umbrales y Errores Comunes',
-          '5. Glosario Técnico y Banco de 10 Preguntas Tipo Examen'
-        ],
-        executive_report: [
-          '1. Síntesis Ejecutiva y Contexto',
-          '2. Hallazgos, Métricas Clave y Análisis Comparativo',
-          '3. Decisiones Vinculantes y Riesgos Identificados',
-          '4. Plan de Acción, Responsables y Próximos Pasos'
-        ],
-        diagnostic_report: [
-          'I. Resumen del Escenario y Evidencia Observada',
-          'II. Análisis de Causa Raíz por Capas',
-          'III. Procedimiento de Validación y Aislamiento',
-          'IV. Acciones Correctivas, Preventivas y Conclusiones'
-        ]
-      };
-      const baseTitles = fallbackTitlesByType[tplKey] || fallbackTitlesByType.executive_report;
-      sections = baseTitles.map((t, idx) => ({
-        id: `sec-${idx + 1}`,
-        title: t,
-        focus: cleanInstructions || 'Desarrollar íntegramente este apartado usando grabaciones y materiales adjuntos.',
-        targetMaterialIndexes: allMatIndexes.filter((_, pos) => pos % baseTitles.length === idx),
-        includeChecklist: idx === baseTitles.length - 1
-      }));
+      const matEntries = uniqueMaterials.map((mat, idx) => ({ mat, idx1: idx + 1 }));
+      const primaries = matEntries.filter(x => String(x.mat?.kind || '').toLowerCase() !== 'youtube');
+      const secondaries = matEntries.filter(x => String(x.mat?.kind || '').toLowerCase() === 'youtube');
+
+      if (uniqueMaterials.length > 0 && ['technical_manual', 'study_guide', 'custom'].includes(tplKey) && primaries.length >= 2) {
+        const primaryGroups = [];
+        if (primaries.length <= 7) {
+          primaries.forEach(p => primaryGroups.push([p]));
+        } else {
+          const groupCount = 7;
+          const perGroup = Math.ceil(primaries.length / groupCount);
+          for (let i = 0; i < primaries.length; i += perGroup) {
+            primaryGroups.push(primaries.slice(i, i + perGroup));
+          }
+        }
+
+        sections = primaryGroups.map((grp, i) => {
+          const titles = grp.map(g => String(g.mat?.title || g.mat?.name || `Módulo ${i + 1}`).trim());
+          return {
+            id: `sec-${i + 1}`,
+            title: `Capítulo ${i + 1}: ${titles.join(' + ')}`,
+            focus: `Desarrollar íntegramente ${titles.join(' y ')} con arquitectura, procedimientos paso a paso, comandos CLI exactos, parámetros/umbrales numéricos y tabla de troubleshooting.`,
+            targetMaterialIndexes: grp.map(g => g.idx1),
+            includeChecklist: false
+          };
+        });
+
+        // Emparejar videos de YouTube u otros enlaces al capítulo primario más afín por título/tokens
+        const primaryTokenSets = sections.map(s => this.extractSignificantTokens(s.title));
+        secondaries.forEach(secItem => {
+          const secTokens = this.extractSignificantTokens(`${secItem.mat?.title || ''} ${secItem.mat?.summary || ''}`);
+          let bestIdx = -1;
+          let bestScore = 0;
+          primaryTokenSets.forEach((pToks, pIdx) => {
+            const score = countTokenOverlap(secTokens, pToks);
+            if (score > bestScore) {
+              bestScore = score;
+              bestIdx = pIdx;
+            }
+          });
+          if (bestIdx === -1) {
+            // Si empata a 0, elegir el capítulo primario cuyo índice sea más cercano
+            let minDist = Infinity;
+            sections.forEach((secObj, sIdx) => {
+              const dist = Math.min(...secObj.targetMaterialIndexes.map(pNum => Math.abs(pNum - secItem.idx1)));
+              if (dist < minDist) {
+                minDist = dist;
+                bestIdx = sIdx;
+              }
+            });
+            if (bestIdx === -1) bestIdx = 0;
+          }
+          sections[bestIdx].targetMaterialIndexes.push(secItem.idx1);
+        });
+
+        sections.push({
+          id: `sec-${sections.length + 1}`,
+          title: `Capítulo ${sections.length + 1}: Referencia Rápida, Checklist de Campo y Preguntas de Verificación`,
+          focus: 'Tabla maestra consolidada de puertos, umbrales ópticos, protocolos y códigos críticos; checklist accionable de verificación en campo y banco de preguntas de repaso.',
+          targetMaterialIndexes: [],
+          includeChecklist: true
+        });
+      } else {
+        const fallbackTitlesByType = {
+          technical_manual: [
+            'Capítulo 1: Objetivo, Alcance, Requisitos y Arquitectura',
+            'Capítulo 2: Procedimientos de Configuración e Implementación Paso a Paso',
+            'Capítulo 3: Optimización, Seguridad y Operación Avanzada',
+            'Capítulo 4: Troubleshooting, Diagnóstico y Tablas de Fallas',
+            'Capítulo 5: Referencia Rápida y Checklist de Verificación en Campo'
+          ],
+          study_guide: [
+            '1. Mapa de Temas Clave y Fundamentos',
+            '2. Desarrollo Técnico Consolidado — Módulo I',
+            '3. Desarrollo Técnico Consolidado — Módulo II',
+            '4. Tablas Comparativas, Umbrales y Errores Comunes',
+            '5. Glosario Técnico y Banco de 10 Preguntas Tipo Examen'
+          ],
+          executive_report: [
+            '1. Síntesis Ejecutiva y Contexto',
+            '2. Hallazgos, Métricas Clave y Análisis Comparativo',
+            '3. Decisiones Vinculantes y Riesgos Identificados',
+            '4. Plan de Acción, Responsables y Próximos Pasos'
+          ],
+          diagnostic_report: [
+            'I. Resumen del Escenario y Evidencia Observada',
+            'II. Análisis de Causa Raíz por Capas',
+            'III. Procedimiento de Validación y Aislamiento',
+            'IV. Acciones Correctivas, Preventivas y Conclusiones'
+          ]
+        };
+        const baseTitles = fallbackTitlesByType[tplKey] || fallbackTitlesByType.executive_report;
+        const chunkSize = Math.max(1, Math.ceil(allMatIndexes.length / baseTitles.length));
+        sections = baseTitles.map((t, idx) => ({
+          id: `sec-${idx + 1}`,
+          title: t,
+          focus: cleanInstructions || 'Desarrollar íntegramente este apartado usando grabaciones y materiales adjuntos.',
+          targetMaterialIndexes: allMatIndexes.slice(idx * chunkSize, (idx + 1) * chunkSize),
+          includeChecklist: idx === baseTitles.length - 1
+        }));
+      }
     }
 
     const fallbackTitle = cleanCustomTitle
@@ -5856,7 +5956,7 @@ REGLAS CRÍTICAS DE CALIDAD EDITORIAL:
 5. SALIDA DIRECTA: Empieza tu respuesta EXACTAMENTE con la línea \`## ${cleanSecTitle}\` y usa \`###\` / \`####\` para sus subsecciones.`;
 
     const fullPrompt = buildSectionPrompt(90000, 48000);
-    const compactPrompt = buildSectionPrompt(10000, 7500);
+    const compactPrompt = buildSectionPrompt(5500, 11000);
     const fallbackMd = `## ${cleanSecTitle}\n\n> **NOTA:** No fue posible completar la redacción remota de esta sección por saturación temporal del proveedor de IA. Puedes usar "Regenerar" o editar este bloque manualmente.`;
 
     const res = await this._runLongContextQuery(
@@ -5870,7 +5970,8 @@ REGLAS CRÍTICAS DE CALIDAD EDITORIAL:
         returnMeta: true,
         timeBudgetMs,
         maxSingleCallTimeoutMs: Math.min(30000, Math.max(16000, timeBudgetMs - 10000)),
-        maxOutputTokens: 12288
+        maxOutputTokens: 12288,
+        preferFrontier: true
       }
     );
 
@@ -6032,7 +6133,8 @@ ESTRUCTURA OBLIGATORIA DE TU RESPUESTA (devuelve SOLO estas secciones en Markdow
       useGoogleSearch = false,
       timeoutMs = 20000,
       returnMeta = false,
-      maxOutputTokens = null
+      maxOutputTokens = null,
+      responseMimeType = null
     } = options;
 
     const targetModel = model || this.geminiModel || 'gemini-3.6-flash';
@@ -6045,6 +6147,9 @@ ESTRUCTURA OBLIGATORIA DE TU RESPUESTA (devuelve SOLO estas secciones en Markdow
     const generationConfig = { temperature: 0.2 };
     if (Number.isFinite(maxOutputTokens) && maxOutputTokens > 0) {
       generationConfig.maxOutputTokens = maxOutputTokens;
+    }
+    if (responseMimeType && !useGoogleSearch) {
+      generationConfig.responseMimeType = responseMimeType;
     }
 
     const body = {
