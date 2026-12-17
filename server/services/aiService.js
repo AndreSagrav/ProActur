@@ -5311,17 +5311,7 @@ Devuelve ÚNICAMENTE un objeto JSON válido (sin markdown) con esta estructura e
     };
   }
 
-  // --- GENERADOR PROFESIONAL DE REPORTES, MANUALES TÉCNICOS, GUÍAS Y PRESENTACIONES ---
-  async generateStructuredDocument({
-    docType = 'executive_report',
-    formatStyle = 'auto',
-    customTitle = '',
-    instructions = '',
-    audience = '',
-    meetings = [],
-    includeWebVerification = true,
-    timeBudgetMs = 45000
-  } = {}) {
+  _getDocumentSpec(docType = 'executive_report', formatStyle = 'auto') {
     const DOC_TEMPLATES = {
       executive_report: {
         label: 'Reporte Ejecutivo',
@@ -5389,20 +5379,14 @@ Devuelve ÚNICAMENTE un objeto JSON válido (sin markdown) con esta estructura e
       ? formatStyle
       : tpl.defaultFormat;
     const fmt = FORMAT_STANDARDS[resolvedFormatKey] || FORMAT_STANDARDS.corporate;
+    return { tplKey, tpl, resolvedFormatKey, fmt };
+  }
 
+  _collectDocumentSources(meetings = []) {
     const sorted = Array.isArray(meetings)
       ? [...meetings].sort((a, b) => new Date(a?.createdAt || a?.date || 0) - new Date(b?.createdAt || b?.date || 0))
       : [];
 
-    const cleanInstructions = String(instructions || '').trim();
-    const cleanCustomTitle = String(customTitle || '').trim();
-    const cleanAudience = String(audience || '').trim();
-
-    if (sorted.length === 0 && !cleanInstructions && !cleanCustomTitle) {
-      throw new Error('Selecciona al menos una reunión fuente o escribe instrucciones para generar el documento.');
-    }
-
-    // Deduplicar materiales de apoyo (PDFs, imágenes, enlaces y videos YouTube) entre todas las sesiones seleccionadas
     const uniqueMaterials = [];
     const seenMatKeys = new Set();
     let totalTranscriptChars = 0;
@@ -5426,6 +5410,37 @@ Devuelve ÚNICAMENTE un objeto JSON válido (sin markdown) con esta estructura e
     const materialsInventory = uniqueMaterials.length > 0
       ? uniqueMaterials.map((mat, idx) => `${idx + 1}. [${(mat.kind || 'material').toUpperCase()}] ${mat.title || mat.name || 'Sin título'}${mat.url ? ` (${mat.url})` : ''}`).join('\n')
       : '';
+
+    return { sorted, uniqueMaterials, materialsInventory, totalTranscriptChars, totalMaterialsChars };
+  }
+
+  // --- GENERADOR PROFESIONAL DE REPORTES, MANUALES TÉCNICOS, GUÍAS Y PRESENTACIONES ---
+  async generateStructuredDocument({
+    docType = 'executive_report',
+    formatStyle = 'auto',
+    customTitle = '',
+    instructions = '',
+    audience = '',
+    meetings = [],
+    includeWebVerification = true,
+    timeBudgetMs = 45000
+  } = {}) {
+    const { tplKey, tpl, resolvedFormatKey, fmt } = this._getDocumentSpec(docType, formatStyle);
+    const {
+      sorted,
+      uniqueMaterials,
+      materialsInventory,
+      totalTranscriptChars,
+      totalMaterialsChars
+    } = this._collectDocumentSources(meetings);
+
+    const cleanInstructions = String(instructions || '').trim();
+    const cleanCustomTitle = String(customTitle || '').trim();
+    const cleanAudience = String(audience || '').trim();
+
+    if (sorted.length === 0 && !cleanInstructions && !cleanCustomTitle) {
+      throw new Error('Selecciona al menos una reunión fuente o escribe instrucciones para generar el documento.');
+    }
 
     const buildSourceBlock = (maxTranscriptTotal, maxMaterialsTotal) => {
       if (sorted.length === 0) return 'No se vincularon reuniones previas; redacta el documento según las instrucciones y verificación técnica.';
@@ -5545,6 +5560,423 @@ REGLAS CRÍTICAS DE EXCELENCIA:
       },
       sourceMeetings: sorted.map(m => ({ id: m.id, title: m.title || 'Sesión', createdAt: m.createdAt || null })),
       generatedAt: new Date().toISOString()
+    };
+  }
+
+  // --- GENERACIÓN EDITORIAL MULTI-PASO: 1) PLAN / ÍNDICE ---
+  async planStructuredDocument({
+    docType = 'executive_report',
+    formatStyle = 'auto',
+    customTitle = '',
+    instructions = '',
+    audience = '',
+    meetings = [],
+    timeBudgetMs = 28000
+  } = {}) {
+    const { tplKey, tpl, resolvedFormatKey, fmt } = this._getDocumentSpec(docType, formatStyle);
+    const {
+      sorted,
+      uniqueMaterials,
+      materialsInventory,
+      totalTranscriptChars,
+      totalMaterialsChars
+    } = this._collectDocumentSources(meetings);
+
+    const cleanInstructions = String(instructions || '').trim();
+    const cleanCustomTitle = String(customTitle || '').trim();
+    const cleanAudience = String(audience || '').trim();
+
+    if (sorted.length === 0 && !cleanInstructions && !cleanCustomTitle) {
+      throw new Error('Selecciona al menos una reunión fuente o escribe instrucciones para planificar el documento.');
+    }
+
+    const sessionsBrief = sorted.length > 0
+      ? sorted.map((m, idx) => {
+          const dInfo = this._formatMeetingDateCR(m.createdAt || m.date);
+          const topics = Array.isArray(m.keyTopics) && m.keyTopics.length > 0 ? m.keyTopics.join(' | ') : '';
+          const summary = String(m.summary || '').slice(0, 900);
+          return `Sesión #${idx + 1}: "${m.title || 'Sesión'}" (${dInfo.formatted})\n${topics ? `Temas: ${topics}\n` : ''}${summary ? `Resumen: ${summary}` : ''}`;
+        }).join('\n\n')
+      : 'Sin sesiones vinculadas; basarse en las instrucciones del usuario.';
+
+    const allMatIndexes = uniqueMaterials.map((_, idx) => idx + 1);
+
+    const prompt = `Eres el Arquitecto de Documentación Técnica de ProActur AI.
+Diseña el índice editorial estructurado (capítulos/secciones) para redactar un documento completo, profundo y de primer nivel en español sin condensar información.
+
+CONFIGURACIÓN:
+- Tipo de documento: ${tpl.label}
+- Norma / Estilo: ${fmt.label}
+${cleanCustomTitle ? `- Título solicitado: ${cleanCustomTitle}` : ''}
+${cleanAudience ? `- Audiencia: ${cleanAudience}` : ''}
+${cleanInstructions ? `- Instrucciones de César: ${cleanInstructions}` : ''}
+- Estructura de referencia: ${tpl.structure}
+- Reglas de estilo: ${fmt.rules}
+
+SESIONES FUENTE (${sorted.length}):
+${sessionsBrief}
+
+${materialsInventory ? `INVENTARIO NUMERADO DE MATERIALES Y ENLACES (${uniqueMaterials.length} únicos):\n${materialsInventory}\n` : ''}
+REGLAS DEL ÍNDICE:
+1. Define entre 4 y 8 secciones ("sections") lógicas, secuenciales y bien delimitadas (ej. para manuales largos, un capítulo por bloque temático o arquitectura + capítulo final de checklist/referencia rápida).
+2. Si hay materiales numerados del 1 al ${uniqueMaterials.length}, ASIGNA TODOS los números (1..${uniqueMaterials.length}) distribuidos en "targetMaterialIndexes" de las secciones correspondientes, sin dejar ningún material huérfano.
+3. Si el tipo es "presentation_deck", divide en 4 a 6 bloques temáticos de diapositivas (ej. "Diapositivas 1–3: ...", "Diapositivas 4–6: ...").
+4. Devuelve ÚNICAMENTE un objeto JSON válido (sin markdown ni texto extra) con esta estructura exacta:
+{
+  "title": "${cleanCustomTitle || 'Título profesional y específico del documento'}",
+  "subtitle": "Subtítulo descriptivo breve (programa, ámbito o norma)",
+  "intro": "Un párrafo ejecutivo sólido (3-5 líneas) presentando el propósito, alcance y fuentes cubiertas.",
+  "sections": [
+    {
+      "id": "sec-1",
+      "title": "Capítulo 1: Título claro del capítulo",
+      "focus": "Lista concreta de protocolos, procedimientos, comandos CLI, tablas y temas que deben desarrollarse aquí.",
+      "targetMaterialIndexes": [1],
+      "includeChecklist": false
+    }
+  ]
+}`;
+
+    const res = await this._runLongContextQuery(
+      prompt,
+      '',
+      prompt,
+      {
+        useGoogleSearch: false,
+        returnMeta: true,
+        timeBudgetMs,
+        maxSingleCallTimeoutMs: Math.min(20000, Math.max(8000, timeBudgetMs - 4000)),
+        maxOutputTokens: 4096
+      }
+    );
+
+    const parsed = this.cleanJsonResponse(res?.answer);
+    let sections = Array.isArray(parsed?.sections)
+      ? parsed.sections
+          .filter(s => s && typeof s.title === 'string' && s.title.trim())
+          .slice(0, 8)
+          .map((s, idx) => ({
+            id: String(s.id || `sec-${idx + 1}`).trim(),
+            title: String(s.title).replace(/^#+\s*/, '').trim(),
+            focus: String(s.focus || 'Desarrollo técnico detallado con evidencia, comandos, tablas y verificaciones.').trim(),
+            targetMaterialIndexes: Array.isArray(s.targetMaterialIndexes)
+              ? s.targetMaterialIndexes.map(n => Number(n)).filter(n => Number.isInteger(n) && n >= 1 && n <= uniqueMaterials.length)
+              : [],
+            includeChecklist: Boolean(s.includeChecklist)
+          }))
+      : [];
+
+    // Garantizar que ningún material único quede sin asignar si la IA omitió alguno
+    if (sections.length > 0 && uniqueMaterials.length > 0) {
+      const assigned = new Set(sections.flatMap(s => s.targetMaterialIndexes));
+      allMatIndexes.forEach((idxNum, pos) => {
+        if (!assigned.has(idxNum)) {
+          sections[pos % sections.length].targetMaterialIndexes.push(idxNum);
+        }
+      });
+    }
+
+    // Fallback determinista si la IA no devolvió JSON válido
+    if (sections.length === 0) {
+      const fallbackTitlesByType = {
+        technical_manual: [
+          'Capítulo 1: Objetivo, Alcance, Requisitos y Arquitectura',
+          'Capítulo 2: Procedimientos de Configuración e Implementación Paso a Paso',
+          'Capítulo 3: Optimización, Seguridad y Operación Avanzada',
+          'Capítulo 4: Troubleshooting, Diagnóstico y Tablas de Fallas',
+          'Capítulo 5: Referencia Rápida y Checklist de Verificación en Campo'
+        ],
+        study_guide: [
+          '1. Mapa de Temas Clave y Fundamentos',
+          '2. Desarrollo Técnico Consolidado — Módulo I',
+          '3. Desarrollo Técnico Consolidado — Módulo II',
+          '4. Tablas Comparativas, Umbrales y Errores Comunes',
+          '5. Glosario Técnico y Banco de 10 Preguntas Tipo Examen'
+        ],
+        executive_report: [
+          '1. Síntesis Ejecutiva y Contexto',
+          '2. Hallazgos, Métricas Clave y Análisis Comparativo',
+          '3. Decisiones Vinculantes y Riesgos Identificados',
+          '4. Plan de Acción, Responsables y Próximos Pasos'
+        ],
+        diagnostic_report: [
+          'I. Resumen del Escenario y Evidencia Observada',
+          'II. Análisis de Causa Raíz por Capas',
+          'III. Procedimiento de Validación y Aislamiento',
+          'IV. Acciones Correctivas, Preventivas y Conclusiones'
+        ]
+      };
+      const baseTitles = fallbackTitlesByType[tplKey] || fallbackTitlesByType.executive_report;
+      sections = baseTitles.map((t, idx) => ({
+        id: `sec-${idx + 1}`,
+        title: t,
+        focus: cleanInstructions || 'Desarrollar íntegramente este apartado usando grabaciones y materiales adjuntos.',
+        targetMaterialIndexes: allMatIndexes.filter((_, pos) => pos % baseTitles.length === idx),
+        includeChecklist: idx === baseTitles.length - 1
+      }));
+    }
+
+    const fallbackTitle = cleanCustomTitle
+      || (sorted.length === 1 ? `${tpl.label}: ${sorted[0].title || 'Sesión'}` : `${tpl.label} — ${fmt.label}`);
+
+    return {
+      title: String(parsed?.title || fallbackTitle).replace(/^#+\s*/, '').trim(),
+      subtitle: String(parsed?.subtitle || `${tpl.label} · ${fmt.label}`).trim(),
+      intro: String(parsed?.intro || `Documento técnico consolidado bajo ${fmt.label} a partir de ${sorted.length} sesión(es) y ${uniqueMaterials.length} material(es) de apoyo.`).trim(),
+      sections,
+      docType: tplKey,
+      docTypeLabel: tpl.label,
+      formatStyle: resolvedFormatKey,
+      formatStyleLabel: fmt.label,
+      coverageStats: {
+        meetingsCount: sorted.length,
+        materialsCount: uniqueMaterials.length,
+        totalTranscriptChars,
+        totalMaterialsChars
+      },
+      sourceMeetings: sorted.map(m => ({ id: m.id, title: m.title || 'Sesión', createdAt: m.createdAt || null })),
+      model: res?.model || null,
+      provider: res?.provider || null
+    };
+  }
+
+  // --- GENERACIÓN EDITORIAL MULTI-PASO: 2) REDACCIÓN PROFUNDA POR SECCIÓN ---
+  async generateDocumentSection({
+    docType = 'executive_report',
+    formatStyle = 'auto',
+    docTitle = '',
+    section = {},
+    outline = [],
+    previousHeadings = [],
+    instructions = '',
+    audience = '',
+    meetings = [],
+    includeWebVerification = true,
+    timeBudgetMs = 42000
+  } = {}) {
+    const cleanSecTitle = String(section?.title || '').replace(/^#+\s*/, '').trim();
+    if (!cleanSecTitle) {
+      throw new Error('Se requiere el título de la sección a redactar.');
+    }
+
+    const { tpl, fmt } = this._getDocumentSpec(docType, formatStyle);
+    const { sorted, uniqueMaterials } = this._collectDocumentSources(meetings);
+
+    const targetIdxs = Array.isArray(section?.targetMaterialIndexes)
+      ? section.targetMaterialIndexes.map(n => Number(n)).filter(n => Number.isInteger(n) && n >= 1 && n <= uniqueMaterials.length)
+      : [];
+    const focusedMats = targetIdxs.length > 0
+      ? targetIdxs.map(n => uniqueMaterials[n - 1]).filter(Boolean)
+      : uniqueMaterials;
+
+    const cleanInstructions = String(instructions || '').trim();
+    const cleanAudience = String(audience || '').trim();
+    const cleanFocus = String(section?.focus || '').trim();
+    const sectionQuery = `${docTitle} ${cleanSecTitle} ${cleanFocus} ${cleanInstructions}`.trim();
+
+    const outlineText = Array.isArray(outline) && outline.length > 0
+      ? outline.map((s, idx) => `${idx + 1}. ${s.title || s}${String(s.title || s).trim() === cleanSecTitle ? '  <-- [ESTA SECCIÓN]' : ''}`).join('\n')
+      : cleanSecTitle;
+
+    const buildSectionSourceBlock = (maxTxTotal, maxMatsTotal) => {
+      if (sorted.length === 0 && focusedMats.length === 0) {
+        return 'Sin sesiones previas vinculadas; redacta esta sección con rigor técnico verificable.';
+      }
+      const perMeetingBudget = sorted.length > 0 ? Math.max(1500, Math.floor(maxTxTotal / sorted.length)) : 0;
+
+      const sessionsBlock = sorted.map((m, idx) => {
+        const dInfo = this._formatMeetingDateCR(m.createdAt || m.date);
+        const cleanTx = this.collapseWhisperLoops(this.normalizeDomainTerminology((m.transcript || '').trim()));
+        const txExcerpt = cleanTx
+          ? (cleanTx.length > perMeetingBudget
+              ? this.buildSmartTranscriptContext(cleanTx, sectionQuery, perMeetingBudget)
+              : cleanTx)
+          : '';
+        const decisions = Array.isArray(m.keyDecisions) && m.keyDecisions.length > 0
+          ? m.keyDecisions.map(d => `  - ${d}`).join('\n')
+          : '';
+        const tasks = Array.isArray(m.actionItems) && m.actionItems.length > 0
+          ? m.actionItems.map(a => `  - ${a.task || a} [Resp: ${a.assignee || 'Por asignar'} | Plazo: ${a.deadline || 'Pendiente'}]`).join('\n')
+          : '';
+
+        return [
+          `=== SESIÓN #${idx + 1}: "${m.title || 'Sesión'}" (${dInfo.formatted}) ===`,
+          m.summary ? `Resumen: ${m.summary}` : '',
+          decisions ? `Decisiones:\n${decisions}` : '',
+          tasks ? `Tareas:\n${tasks}` : '',
+          txExcerpt ? `Extracto focalizado de transcripción:\n"""\n${txExcerpt}\n"""` : ''
+        ].filter(Boolean).join('\n');
+      }).join('\n\n');
+
+      const matsBlock = focusedMats.length > 0
+        ? this._formatSupportMaterialsContext(focusedMats, maxMatsTotal, sectionQuery)
+        : '';
+
+      return [
+        sessionsBlock,
+        matsBlock ? `\n=== MATERIALES DE APOYO ASIGNADOS A ESTA SECCIÓN (${focusedMats.length}) ===\n${matsBlock}` : ''
+      ].filter(Boolean).join('\n');
+    };
+
+    const prevNote = Array.isArray(previousHeadings) && previousHeadings.length > 0
+      ? `Secciones ya redactadas anteriormente (NO repitas su contenido ni sus encabezados):\n- ${previousHeadings.slice(-8).join('\n- ')}`
+      : '';
+
+    const buildSectionPrompt = (maxTxTotal, maxMatsTotal) => `Eres el Redactor Técnico Senior de ProActur AI.
+Estás redactando EXCLUSIVAMENTE una sección de un documento maestro de primer nivel en español.
+
+DOCUMENTO MAESTRO: "${docTitle || tpl.label}"
+- Tipo: ${tpl.label} | Norma: ${fmt.label}
+${cleanAudience ? `- Audiencia: ${cleanAudience}` : ''}
+${cleanInstructions ? `- Instrucciones generales de César: ${cleanInstructions}` : ''}
+
+ÍNDICE COMPLETO DEL DOCUMENTO:
+${outlineText}
+
+${prevNote}
+
+SECCIÓN QUE DEBES REDACTAR AHORA CON MÁXIMO DETALLE:
+- Encabezado obligatorio de inicio: ## ${cleanSecTitle}
+- Alcance y foco obligatorio: ${cleanFocus || 'Desarrollar exhaustivamente este módulo con procedimientos, umbrales, comandos y tablas.'}
+${section?.includeChecklist ? '- Incluye al cierre de esta sección una subsección ### Checklist de Verificación con casillas "- [ ] ..." accionables.\n' : ''}
+REGLAS DEL ESTILO (${fmt.label}):
+${fmt.rules}
+
+FUENTES FOCALIZADAS PARA ESTA SECCIÓN:
+${buildSectionSourceBlock(maxTxTotal, maxMatsTotal)}
+
+REGLAS CRÍTICAS DE CALIDAD EDITORIAL:
+1. EXHAUSTIVIDAD TÉCNICA SIN ATALLOS: Desarrolla paso a paso con comandos CLI exactos en bloques \`\`\`bash / \`\`\`text, tablas Markdown bien alineadas SIN líneas en blanco entre filas, rutas de menús exactas, valores numéricos (dBm, puertos, códigos, fórmulas) y citas "[Material de apoyo: Título]". Nunca resumas superficialmente si hay datos concretos en las fuentes.
+2. AVISOS NORMALIZADOS: Usa cajas de advertencia en formato blockquote cuando haya riesgos operativos o aclaraciones clave:
+   - > **ADVERTENCIA:** ...
+   - > **PRECAUCIÓN:** ...
+   - > **NOTA:** ...
+3. CERO REPETICIÓN Y CERO INVENCIONES: NO escribas el título principal (# ...), NO escribas tablas de contenidos ni saludos, y NO inventes comandos ni logs que no consten en las fuentes o verificación técnica oficial.
+4. LIMPIEZA DE ASR Y PROTOCOLOS: Respeta la separación entre protocolos (SIP vs IGMPv2, EPON vs GPON) y corrige errores obvios de transcripción de voz.
+5. SALIDA DIRECTA: Empieza tu respuesta EXACTAMENTE con la línea \`## ${cleanSecTitle}\` y usa \`###\` / \`####\` para sus subsecciones.`;
+
+    const fullPrompt = buildSectionPrompt(90000, 48000);
+    const compactPrompt = buildSectionPrompt(10000, 7500);
+    const fallbackMd = `## ${cleanSecTitle}\n\n> **NOTA:** No fue posible completar la redacción remota de esta sección por saturación temporal del proveedor de IA. Puedes usar "Regenerar" o editar este bloque manualmente.`;
+
+    const res = await this._runLongContextQuery(
+      fullPrompt,
+      fallbackMd,
+      compactPrompt,
+      {
+        useGoogleSearch: Boolean(includeWebVerification),
+        preferWebSearch: Boolean(includeWebVerification),
+        webSearchQuery: sectionQuery.slice(0, 140),
+        returnMeta: true,
+        timeBudgetMs,
+        maxSingleCallTimeoutMs: Math.min(30000, Math.max(16000, timeBudgetMs - 10000)),
+        maxOutputTokens: 12288
+      }
+    );
+
+    let md = String(res?.answer || fallbackMd).trim();
+    if (md.startsWith('```') && md.endsWith('```')) {
+      md = md.replace(/^```(?:markdown|md)?\s*/i, '').replace(/\s*```$/i, '').trim();
+    }
+    // Asegurar que empiece limpiamente con ## Título (eliminando eventual # título maestro repetido)
+    md = md.replace(/^#\s+[^\r\n]+\r?\n+/, '').trim();
+    if (!/^##\s+/.test(md)) {
+      md = `## ${cleanSecTitle}\n\n${md}`;
+    }
+
+    return {
+      id: String(section?.id || ''),
+      title: cleanSecTitle,
+      markdown: md,
+      model: res?.model || null,
+      provider: res?.provider || null,
+      grounded: Boolean(res?.grounded),
+      sources: Array.isArray(res?.sources) ? res.sources : []
+    };
+  }
+
+  // --- GENERACIÓN EDITORIAL MULTI-PASO: 3) AUDITORÍA TÉCNICA Y APÉNDICE DE FUENTES ---
+  async auditStructuredDocument({
+    docTitle = '',
+    docType = 'executive_report',
+    formatStyle = 'auto',
+    markdown = '',
+    meetings = [],
+    timeBudgetMs = 34000
+  } = {}) {
+    const cleanMd = String(markdown || '').trim();
+    if (!cleanMd) {
+      throw new Error('Se requiere el borrador en Markdown para ejecutar la auditoría.');
+    }
+
+    const { tpl, fmt } = this._getDocumentSpec(docType, formatStyle);
+    const { uniqueMaterials, materialsInventory } = this._collectDocumentSources(meetings);
+
+    const buildAuditPrompt = (maxDraftChars) => {
+      const draftSample = cleanMd.length > maxDraftChars
+        ? `${cleanMd.slice(0, Math.floor(maxDraftChars * 0.6))}\n\n[... sección intermedia resumida para inspección ...]\n\n${cleanMd.slice(-Math.floor(maxDraftChars * 0.35))}`
+        : cleanMd;
+
+      return `Eres el Auditor Técnico y Editor en Jefe de ProActur AI.
+Acabas de revisar el borrador completo de "${docTitle || tpl.label}" (${tpl.label} · ${fmt.label}).
+
+Tu tarea NO es reescribir el documento entero: debes generar ÚNICAMENTE el apéndice final de cierre en Markdown con la trazabilidad real de fuentes y una auditoría técnica honesta y útil.
+
+INVENTARIO REAL DE MATERIALES Y ENLACES DEL PROYECTO (${uniqueMaterials.length}):
+${materialsInventory || 'No se adjuntaron materiales externos; el documento se basa en la transcripción/instrucciones.'}
+
+BORRADOR GENERADO (${cleanMd.length} caracteres):
+"""
+${draftSample}
+"""
+
+ESTRUCTURA OBLIGATORIA DE TU RESPUESTA (devuelve SOLO estas secciones en Markdown):
+## Apéndice A: Inventario de Fuentes y Enlaces de Referencia
+- Incluye una tabla Markdown compacta con columnas: \`# | Tipo | Título del material | URL / Referencia | Estado de cobertura\` cubriendo todos los materiales del inventario con sus URLs reales (sin inventar URLs).
+
+## Apéndice B: Auditoría Técnica y Verificación de Consistencia
+- Revisa el borrador en busca de: comandos CLI incompletos o con rutas erróneas, años/estándares inconsistentes, posibles residuos fonéticos ASR no corregidos, mezcla indebida de protocolos o materiales del inventario faltantes.
+- Presenta una tabla \`Sección / Elemento | Hallazgo detectado | Corrección o validación recomendada\` (si no hay fallos técnicos relevantes, indícalo claramente en una fila confirmando consistencia y cobertura).
+- No agregues saludos ni bloques \`\`\`markdown envolviendo la respuesta.`;
+    };
+
+    const fullPrompt = buildAuditPrompt(110000);
+    const compactPrompt = buildAuditPrompt(12000);
+
+    const deterministicAppendix = [
+      '## Apéndice A: Inventario de Fuentes y Enlaces de Referencia',
+      uniqueMaterials.length > 0
+        ? [
+            '| # | Tipo | Título del material | URL / Referencia |',
+            '| :-: | :-: | :--- | :--- |',
+            ...uniqueMaterials.map((mat, i) => `| ${i + 1} | ${(mat.kind || 'material').toUpperCase()} | ${String(mat.title || mat.name || 'Sin título').replace(/\|/g, '/')} | ${mat.url ? `[${mat.url}](${mat.url})` : 'Archivo adjunto en sesión'} |`)
+          ].join('\n')
+        : 'Documento basado en las sesiones y notas seleccionadas en ProActur.'
+    ].join('\n\n');
+
+    const res = await this._runLongContextQuery(
+      fullPrompt,
+      deterministicAppendix,
+      compactPrompt,
+      {
+        useGoogleSearch: false,
+        returnMeta: true,
+        timeBudgetMs,
+        maxSingleCallTimeoutMs: Math.min(22000, Math.max(9000, timeBudgetMs - 6000)),
+        maxOutputTokens: 4096
+      }
+    );
+
+    let appendix = String(res?.answer || deterministicAppendix).trim();
+    if (appendix.startsWith('```') && appendix.endsWith('```')) {
+      appendix = appendix.replace(/^```(?:markdown|md)?\s*/i, '').replace(/\s*```$/i, '').trim();
+    }
+
+    return {
+      appendixMarkdown: appendix,
+      model: res?.model || null,
+      provider: res?.provider || null,
+      auditedAt: new Date().toISOString()
     };
   }
 

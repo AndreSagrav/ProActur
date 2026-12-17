@@ -1554,6 +1554,12 @@ router.post('/meetings/:id/materials/:materialId/apply-transcript', async (req, 
   }
 });
 
+async function resolveMeetingsByIds(meetingIds = []) {
+  if (!Array.isArray(meetingIds) || meetingIds.length === 0) return [];
+  const allMeetings = await storageService.getAllMeetings();
+  return allMeetings.filter(m => meetingIds.includes(m.id));
+}
+
 // Generador profesional de reportes, manuales ISO 82079, informes IEEE/APA y presentaciones
 router.post('/documents/generate', async (req, res) => {
   try {
@@ -1567,11 +1573,7 @@ router.post('/documents/generate', async (req, res) => {
       includeWebVerification = true
     } = req.body || {};
 
-    let selectedMeetings = [];
-    if (Array.isArray(meetingIds) && meetingIds.length > 0) {
-      const allMeetings = await storageService.getAllMeetings();
-      selectedMeetings = allMeetings.filter(m => meetingIds.includes(m.id));
-    }
+    const selectedMeetings = await resolveMeetingsByIds(meetingIds);
 
     if (selectedMeetings.length === 0 && !String(instructions || '').trim() && !String(customTitle || '').trim()) {
       return res.status(400).json({
@@ -1593,6 +1595,116 @@ router.post('/documents/generate', async (req, res) => {
     res.json({ success: true, document });
   } catch (err) {
     console.error('[Document Generate Error]:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Paso 1 (Multi-capítulo): Planificación e índice estructurado
+router.post('/documents/plan', async (req, res) => {
+  try {
+    const {
+      docType = 'executive_report',
+      formatStyle = 'auto',
+      meetingIds = [],
+      customTitle = '',
+      instructions = '',
+      audience = ''
+    } = req.body || {};
+
+    const selectedMeetings = await resolveMeetingsByIds(meetingIds);
+    if (selectedMeetings.length === 0 && !String(instructions || '').trim() && !String(customTitle || '').trim()) {
+      return res.status(400).json({
+        error: 'Selecciona al menos una reunión fuente o escribe instrucciones para planificar el documento.'
+      });
+    }
+
+    const plan = await aiService.planStructuredDocument({
+      docType,
+      formatStyle,
+      customTitle,
+      instructions,
+      audience,
+      meetings: selectedMeetings,
+      timeBudgetMs: 28000
+    });
+
+    res.json({ success: true, plan });
+  } catch (err) {
+    console.error('[Document Plan Error]:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Paso 2 (Multi-capítulo): Redacción profunda por sección/capítulo
+router.post('/documents/generate-section', async (req, res) => {
+  try {
+    const {
+      docType = 'executive_report',
+      formatStyle = 'auto',
+      docTitle = '',
+      section = {},
+      outline = [],
+      previousHeadings = [],
+      meetingIds = [],
+      instructions = '',
+      audience = '',
+      includeWebVerification = true
+    } = req.body || {};
+
+    if (!section || !String(section.title || '').trim()) {
+      return res.status(400).json({ error: 'Se requiere especificar la sección a redactar.' });
+    }
+
+    const selectedMeetings = await resolveMeetingsByIds(meetingIds);
+    const result = await aiService.generateDocumentSection({
+      docType,
+      formatStyle,
+      docTitle,
+      section,
+      outline,
+      previousHeadings,
+      instructions,
+      audience,
+      meetings: selectedMeetings,
+      includeWebVerification: includeWebVerification !== false,
+      timeBudgetMs: 42000
+    });
+
+    res.json({ success: true, section: result });
+  } catch (err) {
+    console.error('[Document Section Error]:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Paso 3 (Multi-capítulo): Auditoría técnica y apéndice de fuentes
+router.post('/documents/audit', async (req, res) => {
+  try {
+    const {
+      docTitle = '',
+      docType = 'executive_report',
+      formatStyle = 'auto',
+      markdown = '',
+      meetingIds = []
+    } = req.body || {};
+
+    if (!String(markdown || '').trim()) {
+      return res.status(400).json({ error: 'Se requiere el borrador del documento para auditar.' });
+    }
+
+    const selectedMeetings = await resolveMeetingsByIds(meetingIds);
+    const audit = await aiService.auditStructuredDocument({
+      docTitle,
+      docType,
+      formatStyle,
+      markdown,
+      meetings: selectedMeetings,
+      timeBudgetMs: 34000
+    });
+
+    res.json({ success: true, audit });
+  } catch (err) {
+    console.error('[Document Audit Error]:', err);
     res.status(500).json({ error: err.message });
   }
 });
