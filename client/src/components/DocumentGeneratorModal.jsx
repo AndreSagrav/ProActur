@@ -549,6 +549,11 @@ export default function DocumentGeneratorModal({ isOpen, onClose, meetings = [],
                       <Globe className="w-3 h-3" /> Verificado en Web
                     </span>
                   )}
+                  {doc.coverageStats && (
+                    <span className="px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-200 border border-sky-500/30 font-semibold">
+                      {doc.coverageStats.meetingsCount || 0} sesiones · {doc.coverageStats.materialsCount || 0} archivos/enlaces ({Math.round(((doc.coverageStats.totalTranscriptChars || 0) + (doc.coverageStats.totalMaterialsChars || 0)) / 1000)}k chars)
+                    </span>
+                  )}
                 </div>
                 <div className="flex flex-wrap gap-1.5">
                   <button type="button" onClick={exportPrintPdf} className="px-3 py-1.5 rounded-lg text-[11px] font-bold bg-rose-600/20 hover:bg-rose-600/30 text-rose-200 border border-rose-500/30">

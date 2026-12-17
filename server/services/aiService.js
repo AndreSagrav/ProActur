@@ -1872,7 +1872,7 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown):
       }).sort((a, b) => b.score - a.score || a.idx - b.idx);
     }
 
-    const perItemBudget = Math.max(800, Math.floor(maxChars / Math.min(orderedMaterials.length, 8)));
+    const perItemBudget = Math.max(450, Math.floor(maxChars / Math.max(orderedMaterials.length, 1)));
     const blocks = [];
     let totalLen = 0;
 
@@ -1887,9 +1887,12 @@ Devuelve ÚNICAMENTE un JSON válido (sin markdown):
       const rawTranscript = String(m.transcript || '').trim();
       const hasDistinctTranscript = rawTranscript && rawTranscript.length > 40 && rawTranscript !== rawContent;
 
+      const remainingTotal = Math.max(0, maxChars - totalLen);
+      const remainingItems = Math.max(1, orderedMaterials.length - i);
+      const dynamicBudget = Math.max(350, Math.floor(remainingTotal / remainingItems));
       const itemMaxBudget = (hasQuery && i === 0 && orderedMaterials.length > 1 && maxChars <= 10000)
         ? Math.min(maxChars, Math.max(perItemBudget, Math.floor(maxChars * 0.55)))
-        : perItemBudget;
+        : Math.max(perItemBudget, dynamicBudget);
 
       const overhead = (m.title || '').length + (m.summary || '').length + insights.length + 180;
       const remainingBudget = Math.max(400, itemMaxBudget - overhead);
@@ -4623,7 +4626,9 @@ INSTRUCCIONES:
       researchContextBrief = '',
       preloadedWebSources = [],
       returnMeta = false,
-      timeBudgetMs = 42000
+      timeBudgetMs = 42000,
+      maxSingleCallTimeoutMs = 14000,
+      maxOutputTokens = null
     } = options;
     const startedAt = Date.now();
     const getRemainingMs = () => timeBudgetMs - (Date.now() - startedAt);
@@ -4771,12 +4776,13 @@ INSTRUCCIONES:
       const callStart = Date.now();
       try {
         if (provider === 'gemini' && config.GEMINI_API_KEY) {
-          const geminiTimeout = Math.min(14000, Math.max(3500, remainingMs - geminiReserveMs));
+          const geminiTimeout = Math.min(maxSingleCallTimeoutMs, Math.max(3500, remainingMs - geminiReserveMs));
           try {
             const res = await this.callGeminiText(prompt, '', model, {
               useGoogleSearch: Boolean(allowSearch),
               timeoutMs: geminiTimeout,
-              returnMeta: true
+              returnMeta: true,
+              maxOutputTokens
             });
             if (res?.text) {
               modelRegistryService.recordSuccess(provider, model, Date.now() - callStart);
@@ -4795,8 +4801,9 @@ INSTRUCCIONES:
               console.warn(`[LongContext AI] Reintentando ${name} sin google_search:`, gErr.message);
               const resPlain = await this.callGeminiText(prompt, '', model, {
                 useGoogleSearch: false,
-                timeoutMs: Math.min(12000, Math.max(3500, remAfter - geminiReserveMs)),
-                returnMeta: true
+                timeoutMs: Math.min(maxSingleCallTimeoutMs, Math.max(3500, remAfter - geminiReserveMs)),
+                returnMeta: true,
+                maxOutputTokens
               });
               if (resPlain?.text) {
                 modelRegistryService.recordSuccess(provider, model, Date.now() - callStart);
@@ -5395,12 +5402,37 @@ Devuelve ÚNICAMENTE un objeto JSON válido (sin markdown) con esta estructura e
       throw new Error('Selecciona al menos una reunión fuente o escribe instrucciones para generar el documento.');
     }
 
-    const buildSourceBlock = (maxTranscriptTotal, maxMaterialsPerMeeting) => {
+    // Deduplicar materiales de apoyo (PDFs, imágenes, enlaces y videos YouTube) entre todas las sesiones seleccionadas
+    const uniqueMaterials = [];
+    const seenMatKeys = new Set();
+    let totalTranscriptChars = 0;
+    let totalMaterialsChars = 0;
+
+    for (const m of sorted) {
+      totalTranscriptChars += String(m?.transcript || '').trim().length;
+      const mats = Array.isArray(m?.supportMaterials) ? m.supportMaterials : [];
+      for (const mat of mats) {
+        if (!mat || typeof mat !== 'object') continue;
+        const urlKey = mat.url ? String(mat.url).trim().toLowerCase() : '';
+        const titleKey = this.normalizeCompareKey(mat.title || mat.name || '');
+        const key = urlKey || titleKey || mat.id;
+        if (!key || seenMatKeys.has(key)) continue;
+        seenMatKeys.add(key);
+        uniqueMaterials.push(mat);
+        totalMaterialsChars += String(mat.summary || '').length + String(mat.extractedContent || '').length + String(mat.transcript || '').length;
+      }
+    }
+
+    const materialsInventory = uniqueMaterials.length > 0
+      ? uniqueMaterials.map((mat, idx) => `${idx + 1}. [${(mat.kind || 'material').toUpperCase()}] ${mat.title || mat.name || 'Sin título'}${mat.url ? ` (${mat.url})` : ''}`).join('\n')
+      : '';
+
+    const buildSourceBlock = (maxTranscriptTotal, maxMaterialsTotal) => {
       if (sorted.length === 0) return 'No se vincularon reuniones previas; redacta el documento según las instrucciones y verificación técnica.';
       const perMeetingBudget = Math.max(1500, Math.floor(maxTranscriptTotal / sorted.length));
       const queryHint = `${cleanCustomTitle} ${cleanInstructions} ${tpl.label} ${fmt.label}`.trim();
 
-      return sorted.map((m, idx) => {
+      const sessionsBlock = sorted.map((m, idx) => {
         const dInfo = this._formatMeetingDateCR(m.createdAt || m.date);
         const cleanTx = this.collapseWhisperLoops(this.normalizeDomainTerminology((m.transcript || '').trim()));
         const txExcerpt = cleanTx
@@ -5414,7 +5446,6 @@ Devuelve ÚNICAMENTE un objeto JSON válido (sin markdown) con esta estructura e
         const tasks = Array.isArray(m.actionItems) && m.actionItems.length > 0
           ? m.actionItems.map(a => `  - ${a.task || a} [Resp: ${a.assignee || 'Por asignar'} | Plazo: ${a.deadline || 'Pendiente'} | Prioridad: ${a.priority || 'Media'}]`).join('\n')
           : '';
-        const mats = this._formatSupportMaterialsContext(m.supportMaterials || [], maxMaterialsPerMeeting);
 
         return [
           `=== SESIÓN FUENTE #${idx + 1}: "${m.title || 'Sesión'}" ===`,
@@ -5423,14 +5454,23 @@ Devuelve ÚNICAMENTE un objeto JSON válido (sin markdown) con esta estructura e
           Array.isArray(m.keyTopics) && m.keyTopics.length > 0 ? `Temas clave: ${m.keyTopics.join(', ')}` : '',
           decisions ? `Decisiones:\n${decisions}` : '',
           tasks ? `Tareas:\n${tasks}` : '',
-          txExcerpt ? `Transcripción (${cleanTx.length} chars):\n"""\n${txExcerpt}\n"""` : '',
-          mats ? `Material visual adjunto:\n${mats}` : ''
+          txExcerpt ? `Transcripción (${cleanTx.length} chars):\n"""\n${txExcerpt}\n"""` : ''
         ].filter(Boolean).join('\n');
       }).join('\n\n');
+
+      const unifiedMatsBlock = uniqueMaterials.length > 0
+        ? this._formatSupportMaterialsContext(uniqueMaterials, maxMaterialsTotal)
+        : '';
+
+      return [
+        sessionsBlock,
+        materialsInventory ? `\n=== INVENTARIO OBLIGATORIO DE MATERIALES Y ENLACES (${uniqueMaterials.length} únicos — CUBRIR TODOS) ===\n${materialsInventory}` : '',
+        unifiedMatsBlock ? `\n=== CONTENIDO DETALLADO DE MATERIALES DE APOYO, ARCHIVOS Y VIDEOS ===\n${unifiedMatsBlock}` : ''
+      ].filter(Boolean).join('\n');
     };
 
     const buildDocPrompt = (maxTxTotal, maxMats) => `Eres el Redactor Técnico y Consultor Ejecutivo Senior de ProActur AI.
-Tu misión es generar un documento formal, completo, impecable y listo para entregar o imprimir en español.
+Tu misión es generar un documento formal, exhaustivo, completo, impecable y listo para entregar o imprimir en español.
 
 CONFIGURACIÓN DEL DOCUMENTO:
 - Tipo de documento: ${tpl.label}
@@ -5445,18 +5485,19 @@ ${tpl.structure}
 REGLAS DEL ESTILO DE FORMATO (${fmt.label}):
 ${fmt.rules}
 
-FUENTES REALES DEL PROYECTO (${sorted.length} sesiones seleccionadas):
+FUENTES REALES DEL PROYECTO (${sorted.length} sesiones seleccionadas, ${uniqueMaterials.length} materiales/enlaces únicos):
 ${buildSourceBlock(maxTxTotal, maxMats)}
 
 REGLAS CRÍTICAS DE EXCELENCIA:
-1. FIDELIDAD TOTAL: Basa hechos, comandos, configuraciones, cifras y acuerdos en las sesiones y materiales visuales adjuntos ("Material de apoyo"). Nunca inventes decisiones ni logs falsos.
-2. CERO PREMISAS TÉCNICAS MEZCLADAS: Respeta siempre la arquitectura real de protocolos (por ejemplo, nunca mezcles SIP VoIP con IPTV multicast IGMP/IGMPv2).
-3. AUDIO ASR ANTIGUO: Decodifica con rigor técnico transparente errores fonéticos de grabaciones viejas ("118 ringings" -> "180 Ringing", "RTD-PP" -> "RTCP", "IGF link" -> "IGMP Leave", "PicoLT" -> "OLT") e integra el material visual (PDFs, diapositivas, videos de YouTube) citando "[Material de apoyo: Título]".
-4. FORMATO MARKDOWN IMPECABLE: Usa encabezados #, ##, ###, tablas Markdown bien alineadas SIN líneas en blanco entre filas, bloques de código cercados para comandos CLI, citas > y viñetas limpias.
-5. ENTREGA DIRECTA: Devuelve ÚNICAMENTE el cuerpo completo del documento en Markdown, empezando por el encabezado # de título (sin saludos, sin notas introductorias y sin envolver todo el documento en un bloque de código).`;
+1. FIDELIDAD TOTAL Y COBERTURA DEL 100%: Basa hechos, comandos, configuraciones, fórmulas, umbrales y acuerdos en las grabaciones y en TODOS los materiales de apoyo listados (PDFs, diapositivas y videos/enlaces de YouTube). No omitas ningún módulo ni ningún material del inventario; integra cada uno en su sección correspondiente citando "[Material de apoyo: Título]". Nunca inventes decisiones, comandos ni logs falsos.
+2. PRECISIÓN TÉCNICA SIN RESÚMENES SUPERFICIALES: Conserva comandos CLI exactos, rutas de configuración, rangos numéricos (dBm, ms, VLANs, puertos, códigos SIP/IGMP/TR-069, etc.), tablas de atenuación y pasos completos en orden operativo.
+3. CERO PREMISAS TÉCNICAS MEZCLADAS: Respeta siempre la arquitectura real de protocolos (por ejemplo, nunca mezcles SIP VoIP con IPTV multicast IGMP/IGMPv2, ni EPON con GPON).
+4. AUDIO ASR ANTIGUO: Decodifica con rigor técnico transparente errores fonéticos de grabaciones viejas ("118 ringings" -> "180 Ringing", "RTD-PP" -> "RTCP", "IGF link" -> "IGMP Leave", "PicoLT" -> "OLT").
+5. FORMATO MARKDOWN IMPECABLE: Usa encabezados #, ##, ###, tablas Markdown bien alineadas SIN líneas en blanco entre filas, bloques de código cercados para comandos CLI, citas > y viñetas limpias. Al final incluye una sección de Referencias con los enlaces reales de YouTube y documentos fuente.
+6. ENTREGA DIRECTA: Devuelve ÚNICAMENTE el cuerpo completo del documento en Markdown, empezando por el encabezado # de título (sin saludos, sin notas introductorias y sin envolver todo el documento en un bloque de código).`;
 
-    const fullPrompt = buildDocPrompt(200000, 15000);
-    const compactPrompt = buildDocPrompt(26000, 3000);
+    const fullPrompt = buildDocPrompt(200000, 80000);
+    const compactPrompt = buildDocPrompt(18000, 9000);
     const fallbackMd = `# ${cleanCustomTitle || tpl.label}\n\nNo fue posible conectar con los modelos remotos para redactar el documento completo en este instante. Intenta nuevamente en unos segundos.`;
     const searchQuery = `${cleanCustomTitle} ${cleanInstructions} ${sorted.map(m => m.title).join(' ')}`.trim().slice(0, 140);
 
@@ -5469,7 +5510,9 @@ REGLAS CRÍTICAS DE EXCELENCIA:
         preferWebSearch: Boolean(includeWebVerification),
         webSearchQuery: searchQuery,
         returnMeta: true,
-        timeBudgetMs
+        timeBudgetMs,
+        maxSingleCallTimeoutMs: Math.min(34000, Math.max(18000, timeBudgetMs - 10000)),
+        maxOutputTokens: 24576
       }
     );
 
@@ -5494,6 +5537,12 @@ REGLAS CRÍTICAS DE EXCELENCIA:
       provider: res?.provider || null,
       grounded: Boolean(res?.grounded),
       sources: Array.isArray(res?.sources) ? res.sources : [],
+      coverageStats: {
+        meetingsCount: sorted.length,
+        materialsCount: uniqueMaterials.length,
+        totalTranscriptChars,
+        totalMaterialsChars
+      },
       sourceMeetings: sorted.map(m => ({ id: m.id, title: m.title || 'Sesión', createdAt: m.createdAt || null })),
       generatedAt: new Date().toISOString()
     };
@@ -5550,7 +5599,8 @@ REGLAS CRÍTICAS DE EXCELENCIA:
     const {
       useGoogleSearch = false,
       timeoutMs = 20000,
-      returnMeta = false
+      returnMeta = false,
+      maxOutputTokens = null
     } = options;
 
     const targetModel = model || this.geminiModel || 'gemini-3.6-flash';
@@ -5560,9 +5610,14 @@ REGLAS CRÍTICAS DE EXCELENCIA:
     const fullText = systemPrompt ? `${systemPrompt}\n\n${prompt}` : prompt;
     contents.push({ parts: [{ text: fullText }] });
 
+    const generationConfig = { temperature: 0.2 };
+    if (Number.isFinite(maxOutputTokens) && maxOutputTokens > 0) {
+      generationConfig.maxOutputTokens = maxOutputTokens;
+    }
+
     const body = {
       contents,
-      generationConfig: { temperature: 0.2 }
+      generationConfig
     };
     if (useGoogleSearch) {
       body.tools = [{ google_search: {} }];
