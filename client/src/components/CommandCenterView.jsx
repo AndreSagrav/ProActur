@@ -1,9 +1,9 @@
 import React, { useState, useEffect } from 'react';
 import {
-  Sparkles, DollarSign, CheckSquare, Calendar, FileText, ArrowUpRight,
-  TrendingUp, TrendingDown, Clock, AlertCircle, Plus, Mic, Brain,
-  ChevronRight, Wallet, ShieldAlert, X, Edit3, Trash2, CheckCircle2,
-  CreditCard, ArrowDownRight
+  CheckSquare, Calendar, FileText, ArrowUpRight,
+  TrendingUp, TrendingDown, Plus, Mic, Brain,
+  ChevronRight, Wallet, X, Edit3, Trash2, CheckCircle2,
+  CreditCard, ArrowDownRight, Paperclip
 } from 'lucide-react';
 
 const API = import.meta.env.VITE_API_URL || '';
@@ -54,10 +54,6 @@ export default function CommandCenterView({
       console.warn('[Finance Load Warn]', err);
     }
   };
-
-  useEffect(() => {
-    fetchFinance();
-  }, []);
 
   const handleOpenAddTxModal = (defaultType = 'gasto', isSinpe = false) => {
     const defaultAcc = financeSummary.accounts?.find(a => a.type === 'debito') || financeSummary.accounts?.[0];
@@ -141,6 +137,8 @@ export default function CommandCenterView({
   };
 
   const [tasks, setTasks] = useState([]);
+  const [taskFilter, setTaskFilter] = useState('pending'); // 'pending' | 'high' | 'all'
+  const [showMoreTasks, setShowMoreTasks] = useState(false);
   const [showAddTaskModal, setShowAddTaskModal] = useState(false);
   const [editingTask, setEditingTask] = useState(null);
   const [newTaskTitle, setNewTaskTitle] = useState('');
@@ -228,338 +226,431 @@ export default function CommandCenterView({
     } catch (_) {}
   };
 
-  const latestMeeting = meetings[0] || null;
-  const pendingActionsCount = meetings.reduce((acc, m) => acc + (m.actionItems?.filter(a => !a.done)?.length || 0), 0);
+  const isTaskDone = (t) => t?.status === 'completed' || Boolean(t?.done);
+  const pendingTasks = tasks.filter(t => !isTaskDone(t));
+  const highPriorityCount = pendingTasks.filter(t => t.priority === 'high').length;
+  const pendingActionsCount = meetings.reduce(
+    (acc, m) => acc + (m.actionItems?.filter(a => !a.completed && !a.done)?.length || 0),
+    0
+  );
+
+  const liquidCRC = Number(financeSummary.liquidBalanceCRC ?? financeSummary.balanceCRC ?? financeSummary.balance ?? 0);
+  const balanceUSD = Number(financeSummary.balanceUSD || 0);
+  const monthExpense = Number(financeSummary.monthExpense || 0);
+  const monthIncome = Number(financeSummary.monthIncome || 0);
   const hasBudget = Number(financeSummary.budgetLimit) > 0;
   const budgetPercent = hasBudget
-    ? Math.min(100, Math.round(((financeSummary.monthExpense || 0) / financeSummary.budgetLimit) * 100))
+    ? Math.min(100, Math.round((monthExpense / financeSummary.budgetLimit) * 100))
     : 0;
 
-  return (
-    <div className="space-y-6 animate-fade-in pb-12">
-      {/* 1. BRIEFING EJECUTIVO DE IA (Tarjeta Superior de Impacto) */}
-      <div className="relative overflow-hidden rounded-3xl bg-gradient-to-br from-slate-900 via-slate-900/90 to-amber-950/30 border border-amber-500/30 p-6 sm:p-8 shadow-2xl">
-        <div className="absolute -top-24 -right-24 w-72 h-72 bg-amber-500/10 rounded-full blur-3xl pointer-events-none" />
-        <div className="relative z-10 flex flex-col md:flex-row md:items-center justify-between gap-6">
-          <div className="space-y-2 max-w-2xl">
-            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-amber-500/20 border border-amber-500/40 text-amber-300 text-xs font-bold uppercase tracking-wider">
-              <Sparkles className="w-3.5 h-3.5" />
-              <span>Briefing del Día · Asistente Activo</span>
-            </div>
-            <h2 className="text-2xl sm:text-3xl font-black text-white tracking-tight">
-              Centro de Mando ProActur
-            </h2>
-            <p className="text-sm sm:text-base text-slate-300 leading-relaxed font-normal">
-              Tienes <strong className="text-amber-300">{tasks.filter(t => !t.done).length} tareas prioritarias</strong> para hoy, 
-              {hasBudget ? (
-                <> un gasto mensual al <strong className="text-amber-300">{budgetPercent}%</strong> de tu presupuesto y </>
-              ) : (
-                <> un gasto registrado de <strong className="text-white">₡{Number(financeSummary.monthExpense || 0).toLocaleString('es-CR')}</strong> este mes y </>
-              )}
-              <strong className="text-white"> {pendingActionsCount} acuerdos pendientes</strong> de tus reuniones.
-            </p>
-          </div>
+  const priorityRank = { high: 0, medium: 1, low: 2 };
+  const baseTasks = taskFilter === 'pending'
+    ? pendingTasks
+    : (taskFilter === 'high' ? pendingTasks.filter(t => t.priority === 'high') : tasks);
+  const filteredTasks = [...baseTasks].sort((a, b) => {
+    const doneDiff = Number(isTaskDone(a)) - Number(isTaskDone(b));
+    if (doneDiff !== 0) return doneDiff;
+    const pDiff = (priorityRank[a.priority] ?? 3) - (priorityRank[b.priority] ?? 3);
+    if (pDiff !== 0) return pDiff;
+    const da = a.dueDate ? new Date(a.dueDate).getTime() : Number.MAX_SAFE_INTEGER;
+    const db = b.dueDate ? new Date(b.dueDate).getTime() : Number.MAX_SAFE_INTEGER;
+    return da - db;
+  });
+  const visibleTasks = filteredTasks.slice(0, showMoreTasks ? 25 : 6);
+  const recentTxs = Array.isArray(financeSummary.recentTransactions) ? financeSummary.recentTransactions.slice(0, 6) : [];
+  const recentMeetings = Array.isArray(meetings) ? meetings.slice(0, 3) : [];
+  const todayLabel = new Date().toLocaleDateString('es-CR', { weekday: 'long', day: 'numeric', month: 'long' });
 
-          <div className="grid grid-cols-3 sm:flex sm:flex-wrap items-center gap-2 w-full md:w-auto shrink-0">
-            <button
-              type="button"
-              onClick={onStartRecording}
-              className="flex items-center justify-center gap-1.5 px-3 sm:px-4 py-2.5 rounded-2xl bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white font-bold text-xs shadow-lg shadow-red-600/30 transition-all active:scale-95 cursor-pointer text-center"
-            >
-              <Mic className="w-4 h-4 shrink-0" />
-              <span className="truncate">Grabar</span>
-            </button>
-            <button
-              type="button"
-              onClick={onNewNote}
-              className="flex items-center justify-center gap-1.5 px-3 sm:px-4 py-2.5 rounded-2xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 font-bold text-xs transition-all active:scale-95 cursor-pointer text-center"
-            >
-              <Plus className="w-4 h-4 text-amber-400 shrink-0" />
-              <span className="truncate">Nota</span>
-            </button>
-            <button
-              type="button"
-              onClick={onOpenAssistant}
-              className="flex items-center justify-center gap-1.5 px-3 sm:px-4 py-2.5 rounded-2xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-bold text-xs transition-all active:scale-95 cursor-pointer text-center"
-            >
-              <Brain className="w-4 h-4 text-indigo-400 shrink-0" />
-              <span className="truncate">Consultar</span>
-            </button>
-          </div>
+  return (
+    <div className="space-y-4 animate-fade-in pb-8">
+      {/* 1. CABECERA COMPACTA DE 1 FILA */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h2 className="text-lg sm:text-xl font-bold text-white tracking-tight">Centro de Mando</h2>
+          <p className="text-xs text-slate-400 capitalize">{todayLabel} · Resumen operativo</p>
+        </div>
+
+        <div className="flex items-center gap-2 flex-wrap">
+          <button
+            type="button"
+            onClick={onStartRecording}
+            className="h-8 px-3 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 bg-rose-600 hover:bg-rose-500 text-white shadow-sm transition-all active:scale-95 cursor-pointer"
+          >
+            <Mic className="w-3.5 h-3.5 shrink-0" />
+            <span>Grabar</span>
+          </button>
+          <button
+            type="button"
+            onClick={onNewNote}
+            className="h-8 px-3 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.09] text-slate-100 transition-all active:scale-95 cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5 shrink-0" />
+            <span>Nota</span>
+          </button>
+          <button
+            type="button"
+            onClick={onOpenAssistant}
+            className="h-8 px-3 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 bg-indigo-600/20 hover:bg-indigo-600/30 border border-indigo-500/30 text-indigo-200 transition-all active:scale-95 cursor-pointer"
+          >
+            <Brain className="w-3.5 h-3.5 shrink-0" />
+            <span>Consultar IA</span>
+          </button>
         </div>
       </div>
 
-      {/* 2. REJILLA DEL CENTRO DE MANDO (Finanzas + Tareas + Reuniones) */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+      {/* 2. FILA DE 4 KPIs COMPACTOS */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <button
+          type="button"
+          onClick={() => onNavigate && onNavigate('finance')}
+          className="text-left p-3.5 rounded-2xl bg-slate-900/75 hover:bg-slate-900 border border-white/[0.08] hover:border-white/[0.15] transition-all cursor-pointer"
+        >
+          <div className="flex items-center justify-between text-[11px] font-medium text-slate-400">
+            <span>Saldo disponible</span>
+            <Wallet className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+          </div>
+          <div className="text-lg font-bold text-white tabular-nums mt-1 truncate">
+            ₡{liquidCRC.toLocaleString('es-CR', { minimumFractionDigits: 2 })}
+          </div>
+          <div className="text-[11px] text-slate-400 font-mono mt-0.5 truncate">
+            ${balanceUSD.toLocaleString('en-US', { minimumFractionDigits: 2 })} USD
+          </div>
+        </button>
 
-        {/* COLUMNA FINANZAS (6 Cols) */}
-        <div className="lg:col-span-6 space-y-4">
-          <div className="bg-slate-900/90 border border-slate-800 rounded-3xl p-6 shadow-xl space-y-5">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2.5">
-                <div className="w-9 h-9 rounded-2xl bg-emerald-500/20 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
-                  <Wallet className="w-5 h-5" />
-                </div>
-                <div>
-                  <h3 className="text-base font-bold text-white">Finanzas & Cuentas</h3>
-                  <p className="text-xs text-slate-400">Control de flujo y presupuestos</p>
-                </div>
+        <button
+          type="button"
+          onClick={() => onNavigate && onNavigate('finance')}
+          className="text-left p-3.5 rounded-2xl bg-slate-900/75 hover:bg-slate-900 border border-white/[0.08] hover:border-white/[0.15] transition-all cursor-pointer"
+        >
+          <div className="flex items-center justify-between text-[11px] font-medium text-slate-400">
+            <span>Gasto del mes</span>
+            <TrendingDown className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+          </div>
+          <div className="text-lg font-bold text-white tabular-nums mt-1 truncate">
+            ₡{monthExpense.toLocaleString('es-CR', { minimumFractionDigits: 2 })}
+          </div>
+          {hasBudget ? (
+            <div className="mt-1 space-y-1">
+              <div className="text-[11px] text-slate-400 truncate">
+                {budgetPercent}% de ₡{Number(financeSummary.budgetLimit || 0).toLocaleString('es-CR')}
               </div>
-              <div className="flex items-center gap-1.5 flex-wrap">
-                <button 
-                  type="button"
-                  onClick={() => onNavigate && onNavigate('finance')}
-                  className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold flex items-center gap-1 cursor-pointer transition-all"
-                  title="Abrir módulo completo de Finanzas"
-                >
-                  <span>Detalle</span>
-                  <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
-                </button>
-                <button 
-                  type="button"
-                  onClick={() => handleOpenSinpeModal('gasto')}
-                  className="px-2.5 py-1.5 rounded-xl bg-gradient-to-r from-emerald-600 via-teal-600 to-cyan-600 hover:from-emerald-500 hover:to-cyan-500 text-white text-xs font-bold flex items-center gap-1 cursor-pointer transition-all active:scale-95 shadow-md shadow-emerald-600/25 border border-emerald-400/30"
-                  title="Registrar transferencia SINPE Móvil enviada o recibida"
-                >
-                  <span className="text-xs">📲</span>
-                  <span>SINPE</span>
-                </button>
-                <button 
-                  type="button"
-                  onClick={() => handleOpenAddTxModal('gasto', false)}
-                  className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-bold flex items-center gap-1 cursor-pointer transition-all active:scale-95"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Movimiento</span>
-                </button>
+              <div className="w-full bg-slate-800 h-1 rounded-full overflow-hidden">
+                <div
+                  className={`h-full rounded-full ${budgetPercent > 85 ? 'bg-rose-500' : 'bg-emerald-400'}`}
+                  style={{ width: `${budgetPercent}%` }}
+                />
               </div>
             </div>
-
-            {/* Tarjeta de Saldo */}
-            <div className="p-4 rounded-2xl bg-slate-950/80 border border-slate-800/80 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div>
-                <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider">Saldo Total Disponible</span>
-                <div className="text-2xl sm:text-3xl font-black text-white mt-0.5">
-                  ₡{Number(financeSummary.balanceCRC ?? financeSummary.balance ?? 0).toLocaleString('es-CR', { minimumFractionDigits: 2 })} <span className="text-xs text-emerald-400 font-bold">CRC</span>
-                </div>
-                <div className="text-xs font-semibold text-slate-400 mt-1 flex items-center gap-1.5">
-                  <span>Dólares:</span>
-                  <span className="font-bold text-slate-300 font-mono">${Number(financeSummary.balanceUSD || 0).toLocaleString('en-US', { minimumFractionDigits: 2 })} USD</span>
-                </div>
-              </div>
-              <div className="text-left sm:text-right">
-                <span className="text-[11px] text-slate-400 font-medium">
-                  {hasBudget ? 'Presupuesto Mes' : 'Gastos del Mes'}
-                </span>
-                <div className="text-xs font-bold text-slate-200 mt-1 font-mono">
-                  {hasBudget ? (
-                    `₡${Number(financeSummary.monthExpense || 0).toLocaleString('es-CR')} / ₡${Number(financeSummary.budgetLimit || 0).toLocaleString('es-CR')}`
-                  ) : (
-                    `₡${Number(financeSummary.monthExpense || 0).toLocaleString('es-CR')}`
-                  )}
-                </div>
-                {hasBudget ? (
-                  <div className="w-28 bg-slate-800 h-2 rounded-full overflow-hidden mt-1.5 sm:ml-auto">
-                    <div 
-                      className={`h-full rounded-full ${budgetPercent > 85 ? 'bg-rose-500' : 'bg-emerald-400'}`}
-                      style={{ width: `${budgetPercent}%` }}
-                    />
-                  </div>
-                ) : (
-                  <span className="text-[10px] text-slate-500 block mt-0.5 font-medium">
-                    Sin límite configurado
-                  </span>
-                )}
-              </div>
+          ) : (
+            <div className="text-[11px] text-slate-400 font-mono mt-0.5 truncate">
+              Ingresos: ₡{monthIncome.toLocaleString('es-CR')}
             </div>
+          )}
+        </button>
 
-            {/* Movimientos Recientes */}
-            <div className="space-y-2">
-              <span className="text-xs font-bold text-slate-400 uppercase tracking-wider">Últimos Movimientos</span>
-              <div className="divide-y divide-slate-800/60">
-                {financeSummary.recentTransactions.map(tx => {
-                  const isUSD = (tx.currency || '').toUpperCase() === 'USD';
-                  const symbol = isUSD ? '$' : '₡';
-                  const formattedAmt = Number(tx.amount || 0).toLocaleString(isUSD ? 'en-US' : 'es-CR', { minimumFractionDigits: 2 });
-                  const formattedDate = (() => {
-                    if (!tx.date) return '';
-                    try {
-                      const d = new Date(tx.date);
-                      if (isNaN(d.getTime())) return tx.date;
-                      return d.toLocaleDateString('es-CR', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
-                    } catch (_) {
-                      return tx.date;
-                    }
-                  })();
+        <button
+          type="button"
+          onClick={() => document.getElementById('cc-tasks-panel')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })}
+          className="text-left p-3.5 rounded-2xl bg-slate-900/75 hover:bg-slate-900 border border-white/[0.08] hover:border-white/[0.15] transition-all cursor-pointer"
+        >
+          <div className="flex items-center justify-between text-[11px] font-medium text-slate-400">
+            <span>Tareas pendientes</span>
+            <CheckSquare className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+          </div>
+          <div className="text-lg font-bold text-white tabular-nums mt-1">
+            {pendingTasks.length}
+          </div>
+          <div className="text-[11px] text-slate-400 mt-0.5 truncate">
+            {highPriorityCount} de prioridad alta
+          </div>
+        </button>
 
-                  return (
-                    <div key={tx.id} className="py-2.5 flex items-center justify-between group">
-                      {(() => {
-                        const isIncome = tx.type === 'ingreso' || tx.type === 'income';
-                        return (
-                          <>
-                            <div className="flex items-center gap-3 min-w-0 pr-2">
-                              <div className={`w-7 h-7 rounded-lg flex items-center justify-center text-xs shrink-0 ${
-                                isIncome ? 'bg-emerald-500/20 text-emerald-400' : 'bg-slate-800 text-slate-300'
-                              }`}>
-                                {isIncome ? <TrendingUp className="w-3.5 h-3.5" /> : <TrendingDown className="w-3.5 h-3.5" />}
-                              </div>
-                              <div className="min-w-0">
-                                <div className="text-xs font-bold text-slate-200 truncate">{tx.category}</div>
-                                <div className="text-[10px] text-slate-400 truncate">{tx.note} · {formattedDate}</div>
-                              </div>
-                            </div>
-                            <div className="flex items-center gap-2 shrink-0">
-                              <div className={`text-xs font-bold font-mono ${isIncome ? 'text-emerald-400' : 'text-slate-200'}`}>
-                                {isIncome ? '+' : '-'}{symbol}{formattedAmt}
-                              </div>
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleDeleteTx(tx.id);
-                                }}
-                                className="p-1 rounded-lg text-slate-600 hover:text-rose-400 hover:bg-rose-500/10 transition-colors cursor-pointer"
-                                title="Eliminar este movimiento"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
-                          </>
-                        );
-                      })()}
-                    </div>
-                  );
-                })}
-              </div>
+        <button
+          type="button"
+          onClick={() => onNavigate && onNavigate('meetings')}
+          className="text-left p-3.5 rounded-2xl bg-slate-900/75 hover:bg-slate-900 border border-white/[0.08] hover:border-white/[0.15] transition-all cursor-pointer"
+        >
+          <div className="flex items-center justify-between text-[11px] font-medium text-slate-400">
+            <span>Reuniones</span>
+            <FileText className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+          </div>
+          <div className="text-lg font-bold text-white tabular-nums mt-1">
+            {meetings.length}
+          </div>
+          <div className="text-[11px] text-slate-400 mt-0.5 truncate">
+            {pendingActionsCount} acuerdos pendientes
+          </div>
+        </button>
+      </div>
+
+      {/* 3. REJILLA PRINCIPAL COMPACTA (5 Cols Finanzas + 7 Cols Tareas & Reuniones) */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+
+        {/* COLUMNA IZQUIERDA: FINANZAS (5 Cols) */}
+        <div className="lg:col-span-5 rounded-2xl bg-slate-900/75 border border-white/[0.08] p-4 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-sm font-bold text-white">Finanzas</h3>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => handleOpenSinpeModal('gasto')}
+                className="h-7 px-2.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/30 text-emerald-200 text-[11px] font-semibold cursor-pointer transition-all"
+                title="Registrar transferencia SINPE Móvil"
+              >
+                SINPE
+              </button>
+              <button
+                type="button"
+                onClick={() => handleOpenAddTxModal('gasto', false)}
+                className="h-7 px-2.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.08] text-slate-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-all"
+              >
+                <Plus className="w-3 h-3" />
+                <span>Mov.</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigate && onNavigate('finance')}
+                className="h-7 px-2 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.05] text-[11px] font-semibold inline-flex items-center gap-0.5 cursor-pointer transition-all"
+              >
+                <span>Ver todo</span>
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
             </div>
           </div>
+
+          {recentTxs.length === 0 ? (
+            <p className="text-xs text-slate-500 py-6 text-center">Sin movimientos recientes.</p>
+          ) : (
+            <div className="divide-y divide-white/[0.06]">
+              {recentTxs.map(tx => {
+                const isUSD = (tx.currency || '').toUpperCase() === 'USD';
+                const symbol = isUSD ? '$' : '₡';
+                const formattedAmt = Number(tx.amount || 0).toLocaleString(isUSD ? 'en-US' : 'es-CR', { minimumFractionDigits: 2 });
+                const formattedDate = (() => {
+                  if (!tx.date) return '';
+                  try {
+                    const d = new Date(tx.date);
+                    if (isNaN(d.getTime())) return tx.date;
+                    return d.toLocaleDateString('es-CR', { day: '2-digit', month: 'short' });
+                  } catch (_) {
+                    return tx.date;
+                  }
+                })();
+                const isIncome = tx.type === 'ingreso' || tx.type === 'income';
+
+                return (
+                  <div key={tx.id} className="py-2 flex items-center justify-between gap-2 group">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div className={`w-6 h-6 rounded-full flex items-center justify-center shrink-0 ${
+                        isIncome ? 'bg-emerald-500/15 text-emerald-400' : 'bg-white/[0.05] text-slate-400'
+                      }`}>
+                        {isIncome ? <TrendingUp className="w-3 h-3" /> : <TrendingDown className="w-3 h-3" />}
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-xs font-medium text-slate-200 truncate">
+                          {tx.note || tx.category || 'Movimiento'}
+                        </div>
+                        <div className="text-[10px] text-slate-500 truncate">
+                          {tx.category || 'Varios'}{formattedDate ? ` · ${formattedDate}` : ''}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <span className={`tabular-nums text-xs font-semibold ${isIncome ? 'text-emerald-400' : 'text-slate-200'}`}>
+                        {isIncome ? '+' : '-'}{symbol}{formattedAmt}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleDeleteTx(tx.id);
+                        }}
+                        className="p-1 rounded-md text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 opacity-0 group-hover:opacity-100 transition-all cursor-pointer"
+                        title="Eliminar este movimiento"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
 
-        {/* COLUMNA TAREAS & ACUERDOS (6 Cols) */}
-        <div className="lg:col-span-6 space-y-4">
-          <div className="bg-slate-900/90 border border-slate-800 rounded-3xl p-6 shadow-xl space-y-5">
-            <div className="flex items-center justify-between">
+        {/* COLUMNA DERECHA: TAREAS + REUNIONES RECIENTES (7 Cols) */}
+        <div className="lg:col-span-7 space-y-4">
+          {/* PANEL TAREAS */}
+          <div id="cc-tasks-panel" className="rounded-2xl bg-slate-900/75 border border-white/[0.08] p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2.5">
-                <div className="w-9 h-9 rounded-2xl bg-indigo-500/20 border border-indigo-500/30 flex items-center justify-center text-indigo-400">
-                  <CheckSquare className="w-5 h-5" />
-                </div>
-                <div>
-                  <h3 className="text-base font-bold text-white">Tareas & Pendientes</h3>
-                  <p className="text-xs text-slate-400">Extraídas de reuniones y manuales</p>
-                </div>
-              </div>
-              <div className="flex items-center gap-2">
-                <button 
-                  type="button"
-                  onClick={() => setShowAddTaskModal(true)}
-                  className="px-2.5 py-1.5 rounded-xl bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-500/40 text-indigo-300 text-xs font-bold flex items-center gap-1 cursor-pointer transition-all active:scale-95"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Tarea</span>
-                </button>
-              </div>
-            </div>
-
-            {/* Lista de Tareas */}
-            <div className="space-y-2">
-              {tasks.length === 0 ? (
-                <p className="text-xs text-slate-500 py-3 text-center">No hay tareas pendientes</p>
-              ) : (
-                tasks.map(t => {
-                  const isDone = t.status === 'completed';
-                  return (
-                    <div 
-                      key={t.id} 
-                      onClick={() => setEditingTask(t)}
-                      className={`p-3 rounded-2xl border transition-all cursor-pointer flex items-center justify-between gap-3 ${
-                        isDone 
-                          ? 'bg-slate-950/40 border-slate-800/40 opacity-50' 
-                          : 'bg-slate-950/80 border-slate-800/90 hover:border-indigo-500/40'
+                <h3 className="text-sm font-bold text-white">Tareas</h3>
+                <div className="inline-flex items-center bg-slate-950/70 p-0.5 rounded-lg border border-white/[0.06] text-[11px]">
+                  {[
+                    { id: 'pending', label: 'Pendientes' },
+                    { id: 'high', label: 'Alta' },
+                    { id: 'all', label: 'Todas' }
+                  ].map(tab => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => { setTaskFilter(tab.id); setShowMoreTasks(false); }}
+                      className={`px-2 py-0.5 rounded-md font-semibold transition-all cursor-pointer ${
+                        taskFilter === tab.id
+                          ? 'bg-indigo-600 text-white shadow-sm'
+                          : 'text-slate-400 hover:text-slate-200'
                       }`}
                     >
-                      <div className="flex items-center gap-3 min-w-0">
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setShowAddTaskModal(true)}
+                className="h-7 px-2.5 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/30 border border-indigo-500/30 text-indigo-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-all"
+              >
+                <Plus className="w-3 h-3" />
+                <span>Tarea</span>
+              </button>
+            </div>
+
+            {visibleTasks.length === 0 ? (
+              <p className="text-xs text-slate-500 py-5 text-center">No hay tareas en esta vista.</p>
+            ) : (
+              <div className="divide-y divide-white/[0.06]">
+                {visibleTasks.map(t => {
+                  const isDone = isTaskDone(t);
+                  const dotColor = t.priority === 'high' ? 'bg-rose-400' : t.priority === 'medium' ? 'bg-amber-400' : 'bg-slate-500';
+                  const priLabel = t.priority === 'high' ? 'Alta' : t.priority === 'medium' ? 'Media' : 'Baja';
+
+                  return (
+                    <div
+                      key={t.id}
+                      onClick={() => setEditingTask(t)}
+                      className={`py-2 flex items-center justify-between gap-2 group cursor-pointer ${
+                        isDone ? 'opacity-50' : ''
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
                         <button
                           type="button"
                           onClick={(e) => toggleTask(e, t.id)}
-                          className={`w-5 h-5 rounded-md border flex items-center justify-center transition-all shrink-0 ${
-                            isDone ? 'bg-indigo-600 border-indigo-500 text-white' : 'border-slate-700 bg-slate-900 hover:border-slate-500'
+                          className={`w-4 h-4 rounded border flex items-center justify-center transition-all shrink-0 cursor-pointer ${
+                            isDone ? 'bg-indigo-600 border-indigo-500 text-white' : 'border-slate-600 bg-slate-950 hover:border-slate-400'
                           }`}
                         >
-                          {isDone && <CheckCircle2 className="w-3.5 h-3.5" />}
+                          {isDone && <CheckCircle2 className="w-3 h-3" />}
                         </button>
                         <div className="min-w-0">
-                          <p className={`text-xs font-bold truncate ${isDone ? 'line-through text-slate-500' : 'text-slate-200'}`}>
+                          <p className={`text-xs font-medium truncate ${isDone ? 'line-through text-slate-500' : 'text-slate-200'}`}>
                             {t.title}
                           </p>
-                          <div className="flex items-center gap-2 mt-0.5">
-                            {t.dueDate && (
-                              <span className="text-[10px] text-slate-400 font-medium flex items-center gap-1 font-mono">
-                                <Calendar className="w-2.5 h-2.5" />
-                                {new Date(t.dueDate).toLocaleDateString('es-CR', { month: 'short', day: 'numeric' })}
-                              </span>
-                            )}
-                            {t.notes && (
-                              <span className="text-[10px] text-slate-500 truncate max-w-[180px]">
-                                • {t.notes}
-                              </span>
-                            )}
-                          </div>
+                          {(t.dueDate || t.notes) && (
+                            <div className="flex items-center gap-1.5 text-[10px] text-slate-500 truncate">
+                              {t.dueDate && (
+                                <span className="inline-flex items-center gap-1 font-mono shrink-0">
+                                  <Calendar className="w-2.5 h-2.5" />
+                                  {new Date(t.dueDate).toLocaleDateString('es-CR', { month: 'short', day: 'numeric' })}
+                                </span>
+                              )}
+                              {t.notes && <span className="truncate">· {t.notes}</span>}
+                            </div>
+                          )}
                         </div>
                       </div>
+
                       <div className="flex items-center gap-1.5 shrink-0">
-                        <span className={`text-[9px] px-2 py-0.5 rounded-full font-bold uppercase tracking-wider ${
-                          t.priority === 'high' ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40' : t.priority === 'medium' ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40' : 'bg-slate-800 text-slate-400'
-                        }`}>
-                          {t.priority === 'high' ? 'Alta' : t.priority === 'medium' ? 'Media' : 'Baja'}
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white/[0.04] border border-white/[0.07] text-[10px] font-medium text-slate-300">
+                          <span className={`w-1.5 h-1.5 rounded-full ${dotColor}`} />
+                          {priLabel}
                         </span>
                         <button
                           type="button"
                           onClick={(e) => { e.stopPropagation(); setEditingTask(t); }}
                           title="Editar tarea"
-                          className="p-1.5 text-slate-400 hover:text-indigo-400 active:scale-90 transition-all rounded-lg hover:bg-slate-800"
+                          className="p-1 text-slate-400 hover:text-indigo-300 rounded-md hover:bg-white/[0.06] opacity-0 group-hover:opacity-100 transition-all"
                         >
-                          <Edit3 className="w-3.5 h-3.5" />
+                          <Edit3 className="w-3 h-3" />
                         </button>
                         <button
                           type="button"
                           onClick={(e) => { e.stopPropagation(); handleDeleteTask(t.id); }}
                           title="Eliminar tarea"
-                          className="p-1.5 text-slate-500 hover:text-rose-400 active:scale-90 transition-all rounded-lg hover:bg-rose-500/10"
+                          className="p-1 text-slate-400 hover:text-rose-400 rounded-md hover:bg-rose-500/10 opacity-0 group-hover:opacity-100 transition-all"
                         >
-                          <Trash2 className="w-3.5 h-3.5 text-rose-400" />
+                          <Trash2 className="w-3 h-3" />
                         </button>
                       </div>
                     </div>
                   );
-                })
-              )}
+                })}
+              </div>
+            )}
+
+            {filteredTasks.length > 6 && (
+              <div className="pt-1 border-t border-white/[0.06] flex justify-center">
+                <button
+                  type="button"
+                  onClick={() => setShowMoreTasks(v => !v)}
+                  className="text-[11px] font-semibold text-indigo-300 hover:text-indigo-200 py-1 cursor-pointer transition-colors"
+                >
+                  {showMoreTasks
+                    ? 'Mostrar menos'
+                    : `Ver ${Math.min(25, filteredTasks.length) - 6} más (${filteredTasks.length} en total)`}
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* PANEL REUNIONES RECIENTES */}
+          <div className="rounded-2xl bg-slate-900/75 border border-white/[0.08] p-4 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-sm font-bold text-white">Reuniones recientes</h3>
+              <button
+                type="button"
+                onClick={() => onNavigate && onNavigate('meetings')}
+                className="h-7 px-2 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.05] text-[11px] font-semibold inline-flex items-center gap-0.5 cursor-pointer transition-all"
+              >
+                <span>Ver todas</span>
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
             </div>
 
-            {/* Tarjeta de Última Reunión */}
-            {latestMeeting && (
-              <div className="pt-2 border-t border-slate-800/80">
-                <div className="flex items-center justify-between mb-2">
-                  <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider">Última Reunión Registrada</span>
-                  <button 
-                    type="button"
-                    onClick={() => onNavigate?.('meetings')} 
-                    className="text-[11px] text-indigo-400 hover:underline font-bold cursor-pointer"
-                  >
-                    Abrir minuta
-                  </button>
-                </div>
-                <div className="p-3.5 rounded-2xl bg-slate-950/90 border border-slate-800/90 space-y-1.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <h4 className="text-xs font-black text-white truncate">{latestMeeting.title}</h4>
-                    <span className="text-[10px] text-slate-400 shrink-0">
-                      {new Date(latestMeeting.createdAt).toLocaleDateString('es-CR')}
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-slate-300 line-clamp-2">
-                    {latestMeeting.summary || 'Minuta lista con acuerdos y puntos de seguimiento.'}
-                  </p>
-                </div>
+            {recentMeetings.length === 0 ? (
+              <p className="text-xs text-slate-500 py-4 text-center">Aún no hay reuniones grabadas.</p>
+            ) : (
+              <div className="divide-y divide-white/[0.06]">
+                {recentMeetings.map(m => {
+                  const matCount = Array.isArray(m.supportMaterials) ? m.supportMaterials.length : 0;
+                  return (
+                    <div
+                      key={m.id}
+                      onClick={() => onNavigate && onNavigate('meetings')}
+                      className="py-2 flex items-start justify-between gap-3 cursor-pointer hover:bg-white/[0.03] -mx-2 px-2 rounded-lg transition-colors"
+                    >
+                      <div className="min-w-0">
+                        <h4 className="text-xs font-semibold text-slate-200 truncate">{m.title || 'Reunión sin título'}</h4>
+                        <p className="text-[11px] text-slate-400 line-clamp-1 mt-0.5">
+                          {m.summary || 'Minuta lista con acuerdos y puntos de seguimiento.'}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0 pt-0.5">
+                        {matCount > 0 && (
+                          <span className="inline-flex items-center gap-1 text-[10px] text-amber-300 font-semibold px-1.5 py-0.5 rounded bg-amber-500/10 border border-amber-500/20">
+                            <Paperclip className="w-2.5 h-2.5" />
+                            {matCount}
+                          </span>
+                        )}
+                        <span className="text-[10px] text-slate-500 font-mono">
+                          {new Date(m.createdAt || Date.now()).toLocaleDateString('es-CR', { day: '2-digit', month: 'short' })}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>
